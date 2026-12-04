@@ -164,6 +164,13 @@ bool PermuteKernelRef::Validate(const Params& p) const {
        DO_NOT_USE_THIS_KERNEL(p.layerID);
     }
 
+    // params.order is built from the op's rank at IR-transform time; GetJitConstants() indexes a
+    // per-channel-count table sized from the input layout's own reported channel count. If the two
+    // disagree (e.g. a mismatched format tag on the input), that indexing is out of bounds.
+    if (params.order.size() != DataTensor::ChannelsCount(params.inputs[0].GetLayout())) {
+        DO_NOT_USE_THIS_KERNEL(p.layerID);
+    }
+
     return true;
 }
 
