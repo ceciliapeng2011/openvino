@@ -149,6 +149,72 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupConvBackpropData1D_ExplicitPadding_f16,
                                             ::testing::Values(ov::test::utils::DEVICE_GPU)),
                          GroupConvBackpropLayerTest::getTestCaseName);
 
+// Overlap-add 1D grouped cases (kernel=4 > stride=2, depthwise groups=16 and non-depthwise groups=2,8)
+// across VALID with explicit output_shape, SAME_UPPER, and SAME_LOWER padding modes.
+const std::vector<std::vector<ov::Shape>> inputShapes1DOverlap = {{{1, 16, 64}}};
+const std::vector<std::vector<size_t>> kernels1DOverlap = {{4}};
+const std::vector<std::vector<size_t>> strides1DOverlap = {{2}};
+const std::vector<size_t> numOutChannels1DOverlap = {16};
+const std::vector<size_t> numGroups1DOverlap = {2, 8, 16};
+const std::vector<ov::Shape> outputShapes1D = {{130}};
+
+const auto groupConvBackpropData1DParams_AutoPadValid = ::testing::Combine(::testing::ValuesIn(kernels1DOverlap),
+                                                                           ::testing::ValuesIn(strides1DOverlap),
+                                                                           ::testing::Values(std::vector<ptrdiff_t>({0})),
+                                                                           ::testing::Values(std::vector<ptrdiff_t>({0})),
+                                                                           ::testing::ValuesIn(dilations1D),
+                                                                           ::testing::ValuesIn(numOutChannels1DOverlap),
+                                                                           ::testing::ValuesIn(numGroups1DOverlap),
+                                                                           ::testing::Values(ov::op::PadType::VALID),
+                                                                           ::testing::ValuesIn(emptyOutputPadding));
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupConvBackpropData1D_OutputShapeDefined,
+                         GroupConvBackpropLayerTest,
+                         ::testing::Combine(groupConvBackpropData1DParams_AutoPadValid,
+                                            ::testing::ValuesIn(netPrecisions),
+                                            ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(inputShapes1DOverlap)),
+                                            ::testing::ValuesIn(outputShapes1D),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                         GroupConvBackpropLayerTest::getTestCaseName);
+
+const auto groupConvBackpropData1DParams_SameUpper = ::testing::Combine(::testing::ValuesIn(kernels1DOverlap),
+                                                                        ::testing::ValuesIn(strides1DOverlap),
+                                                                        ::testing::Values(std::vector<ptrdiff_t>({0})),
+                                                                        ::testing::Values(std::vector<ptrdiff_t>({0})),
+                                                                        ::testing::ValuesIn(dilations1D),
+                                                                        ::testing::ValuesIn(numOutChannels1DOverlap),
+                                                                        ::testing::ValuesIn(numGroups1DOverlap),
+                                                                        ::testing::Values(ov::op::PadType::SAME_UPPER),
+                                                                        ::testing::ValuesIn(emptyOutputPadding));
+
+const auto groupConvBackpropData1DParams_SameLower = ::testing::Combine(::testing::ValuesIn(kernels1DOverlap),
+                                                                        ::testing::ValuesIn(strides1DOverlap),
+                                                                        ::testing::Values(std::vector<ptrdiff_t>({0})),
+                                                                        ::testing::Values(std::vector<ptrdiff_t>({0})),
+                                                                        ::testing::ValuesIn(dilations1D),
+                                                                        ::testing::ValuesIn(numOutChannels1DOverlap),
+                                                                        ::testing::ValuesIn(numGroups1DOverlap),
+                                                                        ::testing::Values(ov::op::PadType::SAME_LOWER),
+                                                                        ::testing::ValuesIn(emptyOutputPadding));
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupConvBackpropData1D_SameUpper,
+                         GroupConvBackpropLayerTest,
+                         ::testing::Combine(groupConvBackpropData1DParams_SameUpper,
+                                            ::testing::ValuesIn(netPrecisions),
+                                            ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(inputShapes1DOverlap)),
+                                            ::testing::ValuesIn(emptyOutputShape),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                         GroupConvBackpropLayerTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupConvBackpropData1D_SameLower,
+                         GroupConvBackpropLayerTest,
+                         ::testing::Combine(groupConvBackpropData1DParams_SameLower,
+                                            ::testing::ValuesIn(netPrecisions),
+                                            ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(inputShapes1DOverlap)),
+                                            ::testing::ValuesIn(emptyOutputShape),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                         GroupConvBackpropLayerTest::getTestCaseName);
+
 /* ============= 2D GroupConvolution ============= */
 const std::vector<std::vector<ov::Shape>> inputShapes2D = {
         {{1, 16, 10, 10}},
@@ -213,6 +279,66 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupConvBackpropData2D_OutputShapeDefined, Group
                                 ::testing::ValuesIn(outputShapes2D),
                                 ::testing::Values(ov::test::utils::DEVICE_GPU)),
                         GroupConvBackpropLayerTest::getTestCaseName);
+
+const auto groupConvBackpropData2DParams_SameUpper = ::testing::Combine(::testing::ValuesIn(kernels2D),
+                                                                        ::testing::ValuesIn(strides2D),
+                                                                        ::testing::Values(std::vector<ptrdiff_t>({0, 0})),
+                                                                        ::testing::Values(std::vector<ptrdiff_t>({0, 0})),
+                                                                        ::testing::ValuesIn(dilations2D),
+                                                                        ::testing::ValuesIn(numOutChannels),
+                                                                        ::testing::ValuesIn(numGroups),
+                                                                        ::testing::Values(ov::op::PadType::SAME_UPPER),
+                                                                        ::testing::ValuesIn(emptyOutputPadding));
+
+const auto groupConvBackpropData2DParams_SameLower = ::testing::Combine(::testing::ValuesIn(kernels2D),
+                                                                        ::testing::ValuesIn(strides2D),
+                                                                        ::testing::Values(std::vector<ptrdiff_t>({0, 0})),
+                                                                        ::testing::Values(std::vector<ptrdiff_t>({0, 0})),
+                                                                        ::testing::ValuesIn(dilations2D),
+                                                                        ::testing::ValuesIn(numOutChannels),
+                                                                        ::testing::ValuesIn(numGroups),
+                                                                        ::testing::Values(ov::op::PadType::SAME_LOWER),
+                                                                        ::testing::ValuesIn(emptyOutputPadding));
+
+const std::vector<std::vector<size_t>> stridesOutputPadding2D = {{2, 2}};
+const std::vector<std::vector<ptrdiff_t>> outputPadding2D = {{1, 1}};
+
+const auto groupConvBackpropData2DParams_OutputPadding = ::testing::Combine(::testing::ValuesIn(kernels2D),
+                                                                            ::testing::ValuesIn(stridesOutputPadding2D),
+                                                                            ::testing::ValuesIn(padBegins2D),
+                                                                            ::testing::ValuesIn(padEnds2D),
+                                                                            ::testing::ValuesIn(dilations2D),
+                                                                            ::testing::ValuesIn(numOutChannels),
+                                                                            ::testing::ValuesIn(numGroups),
+                                                                            ::testing::Values(ov::op::PadType::EXPLICIT),
+                                                                            ::testing::ValuesIn(outputPadding2D));
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupConvBackpropData2D_SameUpper,
+                         GroupConvBackpropLayerTest,
+                         ::testing::Combine(groupConvBackpropData2DParams_SameUpper,
+                                            ::testing::ValuesIn(netPrecisions),
+                                            ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(inputShapes2D)),
+                                            ::testing::ValuesIn(emptyOutputShape),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                         GroupConvBackpropLayerTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupConvBackpropData2D_SameLower,
+                         GroupConvBackpropLayerTest,
+                         ::testing::Combine(groupConvBackpropData2DParams_SameLower,
+                                            ::testing::ValuesIn(netPrecisions),
+                                            ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(inputShapes2D)),
+                                            ::testing::ValuesIn(emptyOutputShape),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                         GroupConvBackpropLayerTest::getTestCaseName);
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupConvBackpropData2D_OutputPadding,
+                         GroupConvBackpropLayerTest,
+                         ::testing::Combine(groupConvBackpropData2DParams_OutputPadding,
+                                            ::testing::ValuesIn(netPrecisions),
+                                            ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(inputShapes2D)),
+                                            ::testing::ValuesIn(emptyOutputShape),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                         GroupConvBackpropLayerTest::getTestCaseName);
 
 /* ============= 3D GroupConvolution ============= */
 const std::vector<std::vector<ov::Shape>> inputShapes3D = {
@@ -294,6 +420,35 @@ INSTANTIATE_TEST_SUITE_P(smoke_GroupConvBackpropData2D_Dilation,
                          ::testing::Combine(groupConvBackpropData2DParams_Dilation,
                                             ::testing::ValuesIn(netPrecisionsDilation),
                                             ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(inputShapesDilation2D)),
+                                            ::testing::ValuesIn(emptyOutputShape),
+                                            ::testing::Values(ov::test::utils::DEVICE_GPU)),
+                         GroupConvBackpropLayerTest::getTestCaseName);
+
+/* ============= 1D GroupConvolutionBackpropData with Dilation > 1 ============= */
+const std::vector<std::vector<ov::Shape>> inputShapesDilation1D = {{{1, 16, 16}}};
+const std::vector<std::vector<size_t>> kernelsDilation1D = {{3}};
+const std::vector<std::vector<size_t>> stridesDilation1D = {{1}};
+const std::vector<std::vector<ptrdiff_t>> padBeginsDilation1D = {{0}};
+const std::vector<std::vector<ptrdiff_t>> padEndsDilation1D = {{0}};
+const std::vector<std::vector<size_t>> dilationsDilation1D = {{2}};
+const std::vector<size_t> numOutChannelsDilation1D = {16};
+const std::vector<size_t> numGroupsDilation1D = {2, 8, 16};
+
+const auto groupConvBackpropData1DParams_Dilation = ::testing::Combine(::testing::ValuesIn(kernelsDilation1D),
+                                                                       ::testing::ValuesIn(stridesDilation1D),
+                                                                       ::testing::ValuesIn(padBeginsDilation1D),
+                                                                       ::testing::ValuesIn(padEndsDilation1D),
+                                                                       ::testing::ValuesIn(dilationsDilation1D),
+                                                                       ::testing::ValuesIn(numOutChannelsDilation1D),
+                                                                       ::testing::ValuesIn(numGroupsDilation1D),
+                                                                       ::testing::Values(ov::op::PadType::EXPLICIT),
+                                                                       ::testing::ValuesIn(emptyOutputPadding));
+
+INSTANTIATE_TEST_SUITE_P(smoke_GroupConvBackpropData1D_Dilation,
+                         GroupConvBackpropDilationTest,
+                         ::testing::Combine(groupConvBackpropData1DParams_Dilation,
+                                            ::testing::ValuesIn(netPrecisionsDilation),
+                                            ::testing::ValuesIn(ov::test::static_shapes_to_test_representation(inputShapesDilation1D)),
                                             ::testing::ValuesIn(emptyOutputShape),
                                             ::testing::Values(ov::test::utils::DEVICE_GPU)),
                          GroupConvBackpropLayerTest::getTestCaseName);
