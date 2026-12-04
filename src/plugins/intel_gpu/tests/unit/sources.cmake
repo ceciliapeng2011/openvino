@@ -579,6 +579,7 @@ set(GPU_UNIT_TESTS_OCL_RT_SRCS
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/device_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/engine_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/events_test.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/module_tests/kernel_selector_jitter_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/network_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/permute_kernel_ref_validate_test.cpp
     ${CMAKE_CURRENT_LIST_DIR}/module_tests/usm_memory_test.cpp
