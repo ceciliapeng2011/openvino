@@ -716,6 +716,10 @@ JitDefinitions DataTensorJitConstant::GetDefinitions() const {
             definitions.push_back({ index_func_name, index_func_val });
         } else {
             auto f_size = toCodeString(_tensor.Feature().v);
+            // NOTE: the modulo must wrap only "f" (to keep a broadcasted read in-bounds), not "offset + f" --
+            // "offset" can legitimately be an arbitrary multiple of f_size (e.g. a batch-axis in-place crop's
+            // per-segment offset into a larger shared buffer), and wrapping it together with f silently
+            // discards it whenever that happens, causing every segment to alias segment 0's data.
             definitions.push_back({ safe_index_func_name, "(" + offset + " + ((f) % " + f_size + "))" });
             definitions.push_back({ index_func_name, "(" + offset + " + (f))" });
         }
