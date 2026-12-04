@@ -417,7 +417,13 @@ bool program::analyze_output_size_handling_need() {
 void program::prepare_nodes(std::set<std::shared_ptr<program_node>> const& nodes) {
     for (const auto& itr : nodes) {
         if (itr->is_type<data>()) {
-            get_or_create(std::make_shared<input_layout>(itr->id(), itr->as<data>().get_primitive()->mem->get_layout()));
+            // Use the node's current output layout rather than the raw attached memory's own
+            // layout: graph optimizations can reinterpret a constant's declared format/rank (e.g.
+            // fusing a permute into its format tag, or folding a compatible rank-changing reshape)
+            // without reallocating the backing memory to match, so the two can legitimately
+            // diverge. This sub-program mirrors the outer program's already-established shape for
+            // the node, so it must use the same layout the rest of the graph now agrees on.
+            get_or_create(std::make_shared<input_layout>(itr->id(), itr->get_output_layout()));
         } else {
             get_or_create(itr->desc);
         }

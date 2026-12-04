@@ -5,6 +5,8 @@
 #include "test_utils.h"
 #include "program_wrapper.h"
 #include "pass_manager.h"
+#include "intel_gpu/primitives/permute.hpp"
+#include "intel_gpu/primitives/reshape.hpp"
 
 using namespace cldnn;
 using namespace ::tests;
@@ -273,4 +275,58 @@ TEST(propagate_constants, all_reselection_targets_get_consistent_static_impl) {
         << "eltwise_1 should have been reselected to static impl";
     ASSERT_FALSE(impl_2->is_dynamic())
         << "eltwise_2 should have been reselected to static impl";
+}
+
+// Verifies that propagate_constants handles a constant `data` input whose output layout was
+// reinterpreted in-place without reallocating its backing memory (e.g. handle_reshape folding a
+// compatible 4D -> 5D reshape into the `data` node's output layout before a 5D permute).
+// Both program::prepare_nodes() and propagate_constants::calculate() must use the `data` node's
+// current output layout rather than the stale 4D layout on the attached memory buffer.
+TEST(propagate_constants, reinterpreted_data_layout_propagates_without_layout_mismatch) {
+    auto& engine = get_test_engine();
+
+    const layout input_5d_layout{ov::PartialShape{1, 3, 2, 4, 1}, data_types::f32, format::bfzyx};
+    const layout weights_4d_layout{ov::PartialShape{1, 2, 3, 4}, data_types::f32, format::bfyx};
+
+    auto input_mem = engine.allocate_memory(input_5d_layout);
+    auto weights_mem = engine.allocate_memory(weights_4d_layout);
+
+    std::vector<float> input_vals(24);
+    std::vector<float> weight_vals(24);
+    for (size_t i = 0; i < 24; ++i) {
+        input_vals[i] = static_cast<float>(i) * 0.5f;
+        weight_vals[i] = static_cast<float>(i + 1);
+    }
+    set_values(input_mem, input_vals);
+    set_values(weights_mem, weight_vals);
+
+    topology topo(input_layout("input", input_5d_layout),
+                  data("weights", weights_mem),
+                  reshape("weights_5d", input_info("weights"), false, {1, 2, 3, 4, 1}, ov::PartialShape{1, 2, 3, 4, 1}),
+                  permute("weights_perm", input_info("weights_5d"), {0, 2, 1, 3, 4}),
+                  eltwise("sum", input_info("input"), input_info("weights_perm"), eltwise_mode::sum),
+                  reorder("output", input_info("sum"), format::bfzyx, data_types::f32));
+
+    ExecutionConfig config = get_test_default_config(engine);
+    config.set_property(ov::intel_gpu::optimize_data(true));
+    config.set_property(ov::intel_gpu::allow_new_shape_infer(true));
+
+    network net(engine, topo, config);
+    net.set_input_data("input", input_mem);
+    auto outputs = net.execute();
+
+    auto out_mem = outputs.at("output").get_memory();
+    cldnn::mem_lock<float, mem_lock_type::read> out_ptr(out_mem, get_test_stream());
+    ASSERT_EQ(out_mem->count(), 24u);
+
+    // Expected: input[0, d1, d2, d3, 0] + weights[0, d2, d1, d3] for d1 in [0,3), d2 in [0,2), d3 in [0,4).
+    for (size_t d1 = 0; d1 < 3; ++d1) {
+        for (size_t d2 = 0; d2 < 2; ++d2) {
+            for (size_t d3 = 0; d3 < 4; ++d3) {
+                const size_t out_idx = (d1 * 2 + d2) * 4 + d3;
+                const size_t w_idx = (d2 * 3 + d1) * 4 + d3;
+                ASSERT_FLOAT_EQ(out_ptr[out_idx], input_vals[out_idx] + weight_vals[w_idx]) << "Mismatch at (" << d1 << ", " << d2 << ", " << d3 << ")";
+            }
+        }
+    }
 }

@@ -252,7 +252,17 @@ std::list<std::tuple<primitive_id, memory::ptr, cache_tuple>> propagate_constant
     network::ptr net = network::allocate_network(engine, prog, true, true);
     std::map<primitive_id, cache_tuple> weightless_cache_map;
     for (auto& cin : const_inputs) {
-        net->set_input_data(cin->id(), cin->get_attached_memory_ptr());
+        auto cin_mem = cin->get_attached_memory_ptr();
+        // The corresponding input_layout node was declared using cin's current output layout (see
+        // prepare_nodes()), which can differ from the attached memory's own layout after a
+        // format-only or rank-changing reinterpretation elsewhere in the graph (e.g. folding a
+        // compatible reshape into a constant without reallocating it). Bind memory that matches
+        // what was declared so this sub-network sees a consistent layout for its input.
+        const auto& target_layout = cin->get_output_layout();
+        if (cin_mem != nullptr && !target_layout.is_dynamic() && cin_mem->get_layout() != target_layout) {
+            cin_mem = engine.reinterpret_buffer(*cin_mem, target_layout);
+        }
+        net->set_input_data(cin->id(), cin_mem);
 
         auto users = cin->get_users();
         if (users.size() == 1 && users.front()->is_type<reorder>()) {
