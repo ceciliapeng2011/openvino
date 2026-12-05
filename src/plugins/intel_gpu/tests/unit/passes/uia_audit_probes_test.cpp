@@ -30,8 +30,10 @@
 #include "intel_gpu/primitives/fully_connected.hpp"
 #include "intel_gpu/primitives/non_max_suppression.hpp"
 #include "intel_gpu/primitives/reshape.hpp"
-#include "runtime/ocl/ocl_engine.hpp"
-#include "runtime/ocl/ocl_stream.hpp"
+#ifdef OV_GPU_WITH_OCL_RT
+#    include "runtime/ocl/ocl_engine.hpp"
+#    include "runtime/ocl/ocl_stream.hpp"
+#endif
 #include "program_helpers.h"
 #include "activation_inst.h"
 #include "intel_gpu/primitives/condition.hpp"
@@ -972,6 +974,7 @@ TEST(uia_maybe_cpu_probe, dynamic_nms_behind_cbo_reshape) {
 // ===================================================================================================================================
 // NEW-2: an external out-of-order OpenCL queue with a config that says in_order.
 // ===================================================================================================================================
+#ifdef OV_GPU_WITH_OCL_RT
 namespace {
 struct ooq_probe {
     std::string error;
@@ -1060,8 +1063,12 @@ ooq_probe new2_run(engine& eng, bool onednn_node, bool use_onednn_flag, int roun
     return o;
 }
 }  // namespace
+#endif  // OV_GPU_WITH_OCL_RT
 
 TEST(uia_new2_external_ooo_queue, use_onednn_false_probe) {
+#ifndef OV_GPU_WITH_OCL_RT
+    GTEST_SKIP() << "Built without OV_GPU_WITH_OCL_RT";
+#else
     auto& eng = get_test_engine();
     if (!(eng.type() == engine_types::ocl && eng.runtime_type() == runtime_types::ocl)) {
         GTEST_SKIP() << "OCL backend only";
@@ -1073,12 +1080,16 @@ TEST(uia_new2_external_ooo_queue, use_onednn_false_probe) {
         GTEST_SKIP() << "could not run: " << o.error;
     }
     EXPECT_EQ(o.queue_type, "out_of_order");
+#endif
 }
 
 // NEW-2 (expected to fail today): the ocl_stream constructor that takes an external queue handle does not check "sync method none => in_order"
 // (the self-built constructor asserts it), so an external out-of-order queue is accepted together with an in_order config. Not reproduced as a
 // wrong result in 30 rounds of a 24 deep dependent eltwise chain (see the probe above), but nothing orders the kernels.
 TEST(uia_new2_external_ooo_queue, DISABLED_external_ooo_queue_with_in_order_config_is_rejected) {
+#ifndef OV_GPU_WITH_OCL_RT
+    GTEST_SKIP() << "Built without OV_GPU_WITH_OCL_RT";
+#else
     auto& eng = get_test_engine();
     if (!(eng.type() == engine_types::ocl && eng.runtime_type() == runtime_types::ocl)) {
         GTEST_SKIP() << "OCL backend only";
@@ -1087,9 +1098,13 @@ TEST(uia_new2_external_ooo_queue, DISABLED_external_ooo_queue_with_in_order_conf
     std::cout << "[NEW-2 b-strict] stream_created=" << o.stream_created << " queue_type=" << o.queue_type << " sync_method=" << o.sync_method
               << " mismatching_rounds=" << o.mismatching_rounds << "/" << o.rounds << " error='" << o.error << "'" << std::endl;
     EXPECT_FALSE(o.stream_created) << "an out_of_order external queue was accepted for an in_order config (sync_method " << o.sync_method << ")";
+#endif
 }
 
 TEST(uia_new2_external_ooo_queue, onednn_node_probe) {
+#ifndef OV_GPU_WITH_OCL_RT
+    GTEST_SKIP() << "Built without OV_GPU_WITH_OCL_RT";
+#else
     auto& eng = get_test_engine();
     if (!(eng.type() == engine_types::ocl && eng.runtime_type() == runtime_types::ocl)) {
         GTEST_SKIP() << "OCL backend only";
@@ -1099,6 +1114,7 @@ TEST(uia_new2_external_ooo_queue, onednn_node_probe) {
     }
     auto o = new2_run(eng, true, true, 2);
     std::cout << "[NEW-2 a] queue_type=" << o.queue_type << " sync_method=" << o.sync_method << " rounds_completed=" << o.rounds << " error='" << o.error << "'" << std::endl;
+#endif
 }
 
 // ===================================================================================================================================

@@ -34,8 +34,10 @@
 #include "inplace_proposal_guard.h"
 #include "primitive_inst.h"
 #include "program_node.h"
-#include "runtime/ocl/ocl_engine.hpp"
-#include "runtime/ocl/ocl_stream.hpp"
+#ifdef OV_GPU_WITH_OCL_RT
+#    include "runtime/ocl/ocl_engine.hpp"
+#    include "runtime/ocl/ocl_stream.hpp"
+#endif
 
 #include "openvino/op/topk.hpp"
 
