@@ -369,11 +369,14 @@ struct UnifiedIrBundlePaths {
                     }
                     const std::string stem = entry.path().stem().string();
                     if (stem.rfind(prefix, 0) == 0) {
-                        // Exclude split "_adaln_" / "_body_" when probing unified "transformer"
-                        if (submodel == "transformer" &&
-                            (stem.find("_transformer_adaln_") != std::string::npos ||
-                             stem.find("_transformer_body_") != std::string::npos)) {
-                            continue;
+                        // When probing a unified "transformer[_legacygather]", exclude the split
+                        // "_adaln_" / "_body_" IRs and (for plain "transformer") the legacygather family.
+                        if (submodel == "transformer" || submodel == "transformer_legacygather") {
+                            const std::string rest = stem.substr(prefix.size());
+                            if (rest.rfind("adaln_", 0) == 0 || rest.rfind("body_", 0) == 0 ||
+                                (submodel == "transformer" && rest.rfind("legacygather_", 0) == 0)) {
+                                continue;
+                            }
                         }
                         matches.push_back(entry.path());
                     }
@@ -428,6 +431,7 @@ struct UnifiedIrBundlePaths {
     static UnifiedIrBundlePaths resolve(const fs::path& model_dir,
                                         const std::string& task,
                                         bool split_adaln,
+                                        bool legacy_adaln_gather,
                                         bool allow_fl2va_transformer_fallback,
                                         const std::string& text_quant_suffix,
                                         const std::string& vision_quant_suffix,
@@ -465,23 +469,25 @@ struct UnifiedIrBundlePaths {
             find_ir_xml(p.root / "vae", video_vae_fam, "video_vae_decoder", video_vae_quant_suffix);
 
         p.transformer_cfg = find_cfg_json(p.root / "diffusion_models", p.base_family, "transformer_config");
+        // Four transformer IR variants: {segment-slice, legacy per-block Gather} x {unified, split}.
+        const std::string tr_stem = legacy_adaln_gather ? "transformer_legacygather" : "transformer";
         if (!split_adaln) {
             p.transformer_unified_xml = find_transformer_ir_xml(p.root / "diffusion_models",
                                                                 p.base_family,
-                                                                "transformer",
+                                                                tr_stem,
                                                                 transformer_quant_suffix,
                                                                 allow_fl2va_transformer_fallback,
                                                                 p.used_fl2va_transformer_fallback);
         } else {
             p.transformer_adaln_xml = find_transformer_ir_xml(p.root / "diffusion_models",
                                                               p.base_family,
-                                                              "transformer_adaln",
+                                                              tr_stem + "_adaln",
                                                               transformer_quant_suffix,
                                                               allow_fl2va_transformer_fallback,
                                                               p.used_fl2va_transformer_fallback);
             p.transformer_body_xml = find_transformer_ir_xml(p.root / "diffusion_models",
                                                              p.base_family,
-                                                             "transformer_body",
+                                                             tr_stem + "_body",
                                                              transformer_quant_suffix,
                                                              allow_fl2va_transformer_fallback,
                                                              p.used_fl2va_transformer_fallback);

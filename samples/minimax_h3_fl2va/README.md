@@ -12,6 +12,8 @@ Standalone C++20 multi-model pipeline sample that chains **all** MiniMax-H3 subm
 2. **Stage 1b (`tokenizer` + `text_encoder`)**: Pure C++ Qwen byte-level BPE tokenizer (parses `openvino_tokenizer.xml/.bin` or `tokenizer.json` directly) + truncated Qwen3-VL Text Encoder (`minimax_h3_shared_text_encoder_*.xml`) with `<Picture 1..K>: ` splicing, multi-block visual scatter, and multi-image 3D interleaved mRoPE.
 3. **Stage 2 (`video_vae_encoder`)**: Encodes 0 (`t2va`), 1 (`fl2va`), or `K` (`ref2va`) condition images, samples latent posteriors (`TorchMt19937(42)` re-seeded fresh per image) + rectified-flow noise augmentation (`noise_engine(seed)`), and 2x2 patchifies into `condition_video_rows`.
 4. **Stage 3 (`transformer`)**: 50-layer joint video+audio DiT (`fl2va` or `ref2va` family; unified `transformer` or `--split-adaln` `transformer_adaln` + `transformer_body`) with 3D RoPE, AdaLN/timestep gather indices, and shifted-sigma Euler scheduler.
+
+   AdaLN structure is selectable with `--legacy-adaln-gather` (legacy per-block Gather IRs `transformer_legacygather[_adaln|_body]`; default is the segment-slice graph). It composes with `--split-adaln`, giving four transformer IR variants that can coexist in one unified IR dir; all `workflow_*.sh` scripts accept the flag. At startup the sample logs `transformer_adaln_graph=` and warns if the loaded IR disagrees with the flag.
 5. **Stage 4 (`video_vae_decoder`)**: ViT3D temporal chunking + spatial tiling + linear cross-fade blending -> RGB frames.
 6. **Stage 5 (`audio_vae_decoder`)**: Stereo waveform decoding -> PCM16 WAV + optional `ffmpeg` MP4 muxing.
 

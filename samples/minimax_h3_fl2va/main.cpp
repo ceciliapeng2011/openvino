@@ -151,6 +151,7 @@ struct CliOptions {
     int64_t vision_min_pixels = 0;  // 0 = use preprocessor_config.json (or clamp to vision_max_pixels)
     int64_t vision_max_pixels = 0;  // 0 = use preprocessor_config.json; e.g. 65536 caps at 256x256 (64 visual tokens)
     bool split_adaln = false;
+    bool legacy_adaln_gather = false;
     bool allow_fl2va_transformer_fallback = false;
     bool allow_any_duration = false;
     bool keep_video_frames = false;
@@ -209,6 +210,8 @@ void print_usage(const char* prog) {
         << "  --num-inference-steps <n>     Sigma grid size (>1, actual steps = n-1; default: 2)\n"
         << "  --fps <n>                     Output video FPS (default: 4)\n"
         << "  --seed <n>                    PRNG seed (default: 42)\n"
+        << "  --legacy-adaln-gather         Use the legacy per-block AdaLN Gather transformer IRs\n"
+        << "                                (transformer_legacygather[_adaln|_body]); composes with --split-adaln\n"
         << "  --split-adaln                 Run split transformer_adaln (precompute all steps & release) -> body\n"
         << "  --allow-fl2va-transformer-fallback  Allow ref2va smoke runs to fall back to fl2va transformer IRs\n"
         << "  --inference-precision <type>  Optional ov::hint::inference_precision (e.g. f16, bf16, f32)\n"
@@ -293,6 +296,8 @@ CliOptions parse_cli(int argc, char** argv) {
             opts.vision_min_pixels = std::stoll(take(i, arg));
         } else if (arg == "--vision-max-pixels") {
             opts.vision_max_pixels = std::stoll(take(i, arg));
+        } else if (arg == "--legacy-adaln-gather") {
+            opts.legacy_adaln_gather = true;
         } else if (arg == "--split-adaln") {
             opts.split_adaln = true;
         } else if (arg == "--allow-fl2va-transformer-fallback") {
@@ -520,6 +525,29 @@ std::shared_ptr<ov::Model> read_ir_model(
     });
 }
 
+// Reports which AdaLN structure a loaded unified/body transformer IR has: the legacy per-block
+// Gather graph consumes adaln_gather_indices; the segment-slice graph leaves it unused.
+void log_transformer_adaln_graph_shape(const std::shared_ptr<ov::Model>& model, bool expect_legacy_gather) {
+    bool found = false;
+    size_t consumers = 0;
+    for (const auto& param : model->get_parameters()) {
+        if (param->get_friendly_name() == "adaln_gather_indices") {
+            found = true;
+            consumers = param->get_output_target_inputs(0).size();
+            break;
+        }
+    }
+    const bool is_legacy = found && consumers > 0;
+    std::cout << "[MiniMax-H3 Upstream] transformer_adaln_graph="
+              << (is_legacy ? "legacy_per_block_gather" : "segment_slice_fix_active")
+              << " adaln_gather_indices_consumers=" << (found ? std::to_string(consumers) : "param_not_found") << "\n";
+    if (is_legacy != expect_legacy_gather) {
+        std::cout << "[MiniMax-H3 Upstream] WARNING: loaded transformer graph is "
+                  << (is_legacy ? "legacy_per_block_gather" : "segment_slice") << " but --legacy-adaln-gather was "
+                  << (expect_legacy_gather ? "set" : "not set") << " -- check the IR bundle\n";
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -559,6 +587,7 @@ int main(int argc, char** argv) try {
         opts.model_dir,
         opts.task,
         opts.split_adaln,
+        opts.legacy_adaln_gather,
         opts.allow_fl2va_transformer_fallback,
         quant_suffix_hint(
             opts.text_encoder_quant_mode, opts.text_encoder_backup_mode, opts.text_encoder_group_size),
@@ -702,6 +731,8 @@ int main(int argc, char** argv) try {
     const int32_t num_target_video_rows = target_grid_h * target_grid_w * num_target_latent_frames;
     const int32_t num_audio_rows = num_audio_latents * 2;
 
+    std::cout << "[MiniMax-H3 Upstream] split_adaln=" << (opts.split_adaln ? "true" : "false")
+              << " legacy_adaln_gather=" << (opts.legacy_adaln_gather ? "true" : "false") << "\n";
     std::cout << "[MiniMax-H3 Upstream] task=" << opts.task << ", device=" << opts.device
               << ", num_images=" << num_images << ", pixel_grid=" << pixel_height << "x" << pixel_width
               << ", vae_latent_grid=" << latent_height << "x" << latent_width << ", target_grid=" << target_grid_h
@@ -1072,6 +1103,7 @@ int main(int argc, char** argv) try {
         ov::InferRequest tr_req;
         if (!opts.split_adaln) {
             auto tr_model = read_ir_model(core, paths.transformer_unified_xml, "transformer", ref2va_hint);
+            log_transformer_adaln_graph_shape(tr_model, opts.legacy_adaln_gather);
             tr_compiled = run_stage("compile_transformer", [&]() {
                 return core.compile_model(tr_model, opts.device, transformer_props);
             });
@@ -1079,6 +1111,7 @@ int main(int argc, char** argv) try {
             tr_req = tr_compiled.create_infer_request();
         } else {
             auto body_model = read_ir_model(core, paths.transformer_body_xml, "transformer_body", ref2va_hint);
+            log_transformer_adaln_graph_shape(body_model, opts.legacy_adaln_gather);
             tr_compiled = run_stage("compile_transformer_body", [&]() {
                 return core.compile_model(body_model, opts.device, transformer_props);
             });

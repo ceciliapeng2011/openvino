@@ -23,6 +23,7 @@ BUNDLE_ASSETS_DIR="${BUNDLE_ASSETS_DIR:-/home/ceciliapeng/repos/pack_minimax_h3_
 
 DEVICE="GPU"
 SPLIT_ADALN=0
+LEGACY_ADALN_GATHER=0
 TASK="${TASK:-all}"  # t2va | fl2va | ref2va | all
 WIDTH="${WIDTH:-64}"
 HEIGHT="${HEIGHT:-64}"
@@ -37,7 +38,7 @@ REF_IMAGE_1="${REF_IMAGE_1:-$BUNDLE_ASSETS_DIR/red_superboy_on_city_roof.png}"
 REF_IMAGE_2="${REF_IMAGE_2:-$BUNDLE_ASSETS_DIR/mecha_dragon_lightning.png}"
 
 usage() {
-  echo "Usage: $0 [--task all|t2va|fl2va|ref2va] [-d GPU|CPU] [--split-adaln]" >&2
+  echo "Usage: $0 [--task all|t2va|fl2va|ref2va] [-d GPU|CPU] [--split-adaln] [--legacy-adaln-gather]" >&2
   exit 1
 }
 
@@ -53,6 +54,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --split-adaln)
       SPLIT_ADALN=1
+      shift
+      ;;
+    --legacy-adaln-gather)
+      LEGACY_ADALN_GATHER=1
       shift
       ;;
     --image)
@@ -94,11 +99,11 @@ resolve_ir_dir() {
       echo "/mnt/llm_irs/ceciliapeng/minimax_h3_cpp_ir_dump/unified/int8_asym"
       ;;
     turbo4step-split-adaln|split-adaln)
-      echo "/mnt/llm_irs/ceciliapeng/minimax_h3_cpp_ir_dump/unified/int8_asym_turbo_4step_768p_split-adaln"
+      echo "/mnt/llm_irs/ceciliapeng/minimax_h3_cpp_ir_dump/unified/int8_asym_turbo_4step_768p"
       ;;
     turbo4step|turbo4step-normal)
       if [[ "$want_split" -eq 1 ]]; then
-        echo "/mnt/llm_irs/ceciliapeng/minimax_h3_cpp_ir_dump/unified/int8_asym_turbo_4step_768p_split-adaln"
+        echo "/mnt/llm_irs/ceciliapeng/minimax_h3_cpp_ir_dump/unified/int8_asym_turbo_4step_768p"
       else
         echo "/mnt/llm_irs/ceciliapeng/minimax_h3_cpp_ir_dump/unified/int8_asym_turbo_4step_768p"
       fi
@@ -123,19 +128,22 @@ run_single_task() {
   local cur_ir_dir
   cur_ir_dir="$(resolve_ir_dir "$task_split")"
 
+  local tr_stem="transformer"
+  [[ "$LEGACY_ADALN_GATHER" -eq 1 ]] && tr_stem="transformer_legacygather"
+
   if [[ "$cur_task" == "ref2va" ]]; then
     # Auto-probe whether ref2va transformer IRs exist in cur_ir_dir, or if split-adaln bundle has ref2va_transformer_body.
-    if [[ "$task_split" -eq 0 ]] && ! compgen -G "$cur_ir_dir/diffusion_models/minimax_h3_ref2va_transformer_q*.xml" > /dev/null; then
-      local split_candidate="/mnt/llm_irs/ceciliapeng/minimax_h3_cpp_ir_dump/unified/int8_asym_turbo_4step_768p_split-adaln"
+    if [[ "$task_split" -eq 0 ]] && ! compgen -G "$cur_ir_dir/diffusion_models/minimax_h3_ref2va_${tr_stem}_q*.xml" > /dev/null; then
+      local split_candidate="/mnt/llm_irs/ceciliapeng/minimax_h3_cpp_ir_dump/unified/int8_asym_turbo_4step_768p"
       if [[ -z "${IR_DIR:-}" && -d "$split_candidate/diffusion_models" ]]; then
         cur_ir_dir="$split_candidate"
         task_split=1
         echo "[run_small_gpu.sh] Auto-selecting split-adaln bundle for ref2va: $cur_ir_dir"
       fi
     fi
-    if [[ "$task_split" -eq 1 ]] && ! compgen -G "$cur_ir_dir/diffusion_models/minimax_h3_ref2va_transformer_adaln_*.xml" > /dev/null; then
+    if [[ "$task_split" -eq 1 ]] && ! compgen -G "$cur_ir_dir/diffusion_models/minimax_h3_ref2va_${tr_stem}_adaln_*.xml" > /dev/null; then
       task_fallback=1
-    elif [[ "$task_split" -eq 0 ]] && ! compgen -G "$cur_ir_dir/diffusion_models/minimax_h3_ref2va_transformer_q*.xml" > /dev/null; then
+    elif [[ "$task_split" -eq 0 ]] && ! compgen -G "$cur_ir_dir/diffusion_models/minimax_h3_ref2va_${tr_stem}_q*.xml" > /dev/null; then
       task_fallback=1
     fi
   fi
@@ -143,6 +151,9 @@ run_single_task() {
   local split_tag="no-split-adaln"
   if [[ "$task_split" -eq 1 ]]; then
     split_tag="split-adaln"
+  fi
+  if [[ "$LEGACY_ADALN_GATHER" -eq 1 ]]; then
+    split_tag="${split_tag}.legacy-gather"
   fi
   local dev_tag="${DEVICE,,}"
   local out_dir="${ARTIFACT_DIR:-$SAMPLE_DIR/artifacts/small_${cur_task}_${WIDTH}x${HEIGHT}.${dev_tag}.${split_tag}}"
@@ -198,6 +209,9 @@ run_single_task() {
 
   if [[ "$task_split" -eq 1 ]]; then
     cmd+=(--split-adaln)
+  fi
+  if [[ "$LEGACY_ADALN_GATHER" -eq 1 ]]; then
+    cmd+=(--legacy-adaln-gather)
   fi
 
   echo "=== [run_small_gpu.sh] task=$cur_task out=$out_dir ==="

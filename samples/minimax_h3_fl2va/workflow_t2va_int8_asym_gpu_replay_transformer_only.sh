@@ -19,12 +19,13 @@ BIN="${BIN:-$SAMPLE_DIR/build/minimax_h3_fl2va_sample}"
 
 DEVICE="GPU"
 SPLIT_ADALN=0
+LEGACY_ADALN_GATHER=0
 DUMP_MEMORY_POOL=0
 DUMMY_TOKENS=0
 RESOLUTION="${RESOLUTION:-480p}"
 
 usage() {
-  echo "Usage: $0 [-d GPU|CPU] [--split-adaln] [-r 480p|768p|small] [--small] [--dump-memory-pool] [--dummy-tokens <N>]" >&2
+  echo "Usage: $0 [-d GPU|CPU] [--split-adaln] [--legacy-adaln-gather] [-r 480p|768p|small] [--small] [--dump-memory-pool] [--dummy-tokens <N>]" >&2
   exit 1
 }
 
@@ -36,6 +37,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --split-adaln)
       SPLIT_ADALN=1
+      shift
+      ;;
+    --legacy-adaln-gather)
+      LEGACY_ADALN_GATHER=1
       shift
       ;;
     -r|--resolution)
@@ -107,11 +112,11 @@ if [[ -z "${IR_DIR:-}" ]]; then
       IR_DIR="/mnt/llm_irs/ceciliapeng/minimax_h3_cpp_ir_dump/unified/int8_asym"
       ;;
     turbo4step-split-adaln|split-adaln)
-      IR_DIR="/mnt/llm_irs/ceciliapeng/minimax_h3_cpp_ir_dump/unified/int8_asym_turbo_4step_768p_split-adaln"
+      IR_DIR="/mnt/llm_irs/ceciliapeng/minimax_h3_cpp_ir_dump/unified/int8_asym_turbo_4step_768p"
       ;;
     turbo4step|turbo4step-normal)
       if [[ "$SPLIT_ADALN" -eq 1 ]]; then
-        IR_DIR="/mnt/llm_irs/ceciliapeng/minimax_h3_cpp_ir_dump/unified/int8_asym_turbo_4step_768p_split-adaln"
+        IR_DIR="/mnt/llm_irs/ceciliapeng/minimax_h3_cpp_ir_dump/unified/int8_asym_turbo_4step_768p"
       else
         IR_DIR="/mnt/llm_irs/ceciliapeng/minimax_h3_cpp_ir_dump/unified/int8_asym_turbo_4step_768p"
       fi
@@ -126,6 +131,9 @@ fi
 SPLIT_TAG="no-split-adaln"
 if [[ "$SPLIT_ADALN" -eq 1 ]]; then
   SPLIT_TAG="split-adaln"
+fi
+if [[ "$LEGACY_ADALN_GATHER" -eq 1 ]]; then
+  SPLIT_TAG="${SPLIT_TAG}.legacy-gather"
 fi
 
 DEVICE_TAG="${DEVICE,,}"
@@ -181,6 +189,9 @@ CMD=(
 
 if [[ "$SPLIT_ADALN" -eq 1 ]]; then
   CMD+=(--split-adaln)
+fi
+if [[ "$LEGACY_ADALN_GATHER" -eq 1 ]]; then
+  CMD+=(--legacy-adaln-gather)
 fi
 
 "${CMD[@]}" > "$LOG" 2>&1
