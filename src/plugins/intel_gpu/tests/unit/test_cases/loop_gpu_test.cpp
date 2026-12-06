@@ -22,6 +22,19 @@
 
 #include "program_wrapper.h"
 
+#include "common_test_utils/common_utils.hpp"
+#include "openvino/core/model.hpp"
+#include "openvino/op/constant.hpp"
+#include "openvino/op/gather.hpp"
+#include "openvino/op/lstm_cell.hpp"
+#include "openvino/op/reshape.hpp"
+#include "openvino/op/result.hpp"
+#include "openvino/op/tensor_iterator.hpp"
+#include "openvino/op/lstm_sequence.hpp"
+#include "openvino/op/parameter.hpp"
+#include "openvino/op/shape_of.hpp"
+#include "openvino/runtime/core.hpp"
+
 #include <cassert>
 #include <cmath>
 #include <gmock/gmock.h>
@@ -1398,4 +1411,166 @@ void test_loop_gpu_zero_bytes_layout(bool is_caching_test)
 
 TEST(loop_gpu, zero_bytes_layout) {
     test_loop_gpu_zero_bytes_layout<float>(false);
+}
+
+#ifdef GPU_DEBUG_CONFIG
+namespace {
+// Sets an environment variable for the lifetime of the guard and restores the previous state on destruction.
+class scoped_env_var {
+public:
+    scoped_env_var(std::string name, const std::string& value) : m_name(std::move(name)) {
+        if (const char* prev = std::getenv(m_name.c_str())) {
+            m_had_prev = true;
+            m_prev = prev;
+        }
+        set(value);
+    }
+
+    ~scoped_env_var() {
+        if (m_had_prev)
+            set(m_prev);
+        else
+            unset();
+    }
+
+    scoped_env_var(const scoped_env_var&) = delete;
+    scoped_env_var& operator=(const scoped_env_var&) = delete;
+
+private:
+    void set(const std::string& value) {
+#    ifdef _WIN32
+        _putenv_s(m_name.c_str(), value.c_str());
+#    else
+        ::setenv(m_name.c_str(), value.c_str(), 1);
+#    endif
+    }
+
+    void unset() {
+#    ifdef _WIN32
+        _putenv_s(m_name.c_str(), "");
+#    else
+        ::unsetenv(m_name.c_str());
+#    endif
+    }
+
+    std::string m_name;
+    std::string m_prev;
+    bool m_had_prev = false;
+};
+}  // namespace
+
+// OV_GPU_DUMP_PROFILING_DATA_PATH and OV_GPU_AVERAGE_COUNTERS profile every primitive, also in the body of a dynamic
+// loop, whose layouts can stay dynamic. The GPU plugin runs an LSTMSequence with a dynamic sequence length as such a loop.
+TEST(loop_gpu, profiling_dump_with_dynamic_lstm_sequence) {
+    const size_t hidden_size = 8;
+    const size_t input_size = 4;
+    auto x = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::PartialShape{1, -1, static_cast<int64_t>(input_size)});
+    auto seq_len = std::make_shared<ov::op::v8::Gather>(std::make_shared<ov::op::v3::ShapeOf>(x, ov::element::i32),
+                                                        ov::op::v0::Constant::create(ov::element::i32, ov::Shape{1}, {1}),
+                                                        ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0}));
+    auto h0 = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 1, hidden_size}, {0.0f});
+    auto w = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 4 * hidden_size, input_size}, {0.1f});
+    auto r = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 4 * hidden_size, hidden_size}, {0.1f});
+    auto b = ov::op::v0::Constant::create(ov::element::f32, ov::Shape{1, 4 * hidden_size}, {0.1f});
+    auto lstm = std::make_shared<ov::op::v5::LSTMSequence>(x, h0, h0, seq_len, w, r, b, hidden_size, ov::op::RecurrentSequenceDirection::FORWARD);
+    auto model = std::make_shared<ov::Model>(ov::OutputVector{lstm->output(0)}, ov::ParameterVector{x});
+
+    const auto dump_dir = std::filesystem::temp_directory_path() / (ov::test::utils::generateTestFilePrefix() + "_profiling_dump");
+    // The dump option takes a directory, the average counters option a file name prefix
+    const std::vector<std::pair<std::string, std::filesystem::path>> options = {{"OV_GPU_DUMP_PROFILING_DATA_PATH", dump_dir},
+                                                                                {"OV_GPU_AVERAGE_COUNTERS", dump_dir / "average_counters"}};
+    for (const auto& [env_name, env_value] : options) {
+        std::filesystem::remove_all(dump_dir);
+        std::filesystem::create_directories(dump_dir);
+        {
+            scoped_env_var env(env_name, env_value.string());
+            ov::Core core;
+            auto request = core.compile_model(model, get_engine_gpu_device_name()).create_infer_request();
+            for (size_t seq : {10, 7}) {
+                ov::Tensor input(ov::element::f32, ov::Shape{1, seq, input_size});
+                std::fill_n(input.data<float>(), input.get_size(), 1.0f);
+                request.set_input_tensor(input);
+                ASSERT_NO_THROW(request.infer()) << env_name;
+                ASSERT_EQ(request.get_output_tensor().get_shape(), (ov::Shape{1, 1, seq, hidden_size})) << env_name;
+            }
+        }  // The files are written when the networks are destroyed
+        EXPECT_FALSE(std::filesystem::is_empty(dump_dir)) << env_name;
+    }
+    std::filesystem::remove_all(dump_dir);
+}
+#endif  // GPU_DEBUG_CONFIG
+
+// A TensorIterator with two iteration-value outputs becomes one loop with two outputs. The loop addresses the consumers of its outputs by id,
+// so removing the Result reorders of a multi-output loop must not leave those ids dangling. With f32 inference precision no conversion
+// separates the loop from the Result reorders and the network failed at the first inference with
+// "Program doesn't contain primitive node: result:...".
+TEST(loop_gpu, dynamic_tensor_iterator_two_outputs_keeps_result_ids) {
+    constexpr size_t H = 16;
+    constexpr size_t I = 32;
+    const auto et = ov::element::f32;
+    auto sent = std::make_shared<ov::op::v0::Parameter>(et, ov::PartialShape{1, -1, static_cast<int64_t>(I)});
+    auto h_init = std::make_shared<ov::op::v0::Parameter>(et, ov::Shape{1, 1, H});
+    auto c_init = std::make_shared<ov::op::v0::Parameter>(et, ov::Shape{1, 1, H});
+    auto h_t = std::make_shared<ov::op::v0::Parameter>(et, ov::Shape{1, 1, H});
+    auto c_t = std::make_shared<ov::op::v0::Parameter>(et, ov::Shape{1, 1, H});
+    auto x = std::make_shared<ov::op::v0::Parameter>(et, ov::Shape{1, 1, I});
+    auto w = ov::op::v0::Constant::create(et, ov::Shape{4 * H, I}, std::vector<float>(4 * H * I, 0.01f));
+    auto r = ov::op::v0::Constant::create(et, ov::Shape{4 * H, H}, std::vector<float>(4 * H * H, 0.01f));
+    auto c_h = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{1, static_cast<int64_t>(H)});
+    auto c_x = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{2}, std::vector<int64_t>{1, static_cast<int64_t>(I)});
+    auto cell = std::make_shared<ov::op::v4::LSTMCell>(std::make_shared<ov::op::v1::Reshape>(x, c_x, false),
+                                                       std::make_shared<ov::op::v1::Reshape>(h_t, c_h, false),
+                                                       std::make_shared<ov::op::v1::Reshape>(c_t, c_h, false),
+                                                       w,
+                                                       r,
+                                                       H);
+    auto c_out = ov::op::v0::Constant::create(ov::element::i64, ov::Shape{3}, std::vector<int64_t>{1, 1, static_cast<int64_t>(H)});
+    auto h_o = std::make_shared<ov::op::v1::Reshape>(cell->output(0), c_out, false);
+    auto c_o = std::make_shared<ov::op::v1::Reshape>(cell->output(1), c_out, false);
+    auto body = std::make_shared<ov::Model>(ov::OutputVector{h_o, c_o}, ov::ParameterVector{x, h_t, c_t});
+    auto ti = std::make_shared<ov::op::v0::TensorIterator>();
+    ti->set_body(body);
+    ti->set_merged_input(h_t, h_init, h_o);
+    ti->set_merged_input(c_t, c_init, c_o);
+    ti->set_sliced_input(x, sent, 0, 1, 1, -1, 1);
+    auto out_h = ti->get_iter_value(h_o, -1);
+    auto out_c = ti->get_iter_value(c_o, -1);
+    auto model = std::make_shared<ov::Model>(
+        ov::ResultVector{std::make_shared<ov::op::v0::Result>(out_h), std::make_shared<ov::op::v0::Result>(out_c)},
+        ov::ParameterVector{sent, h_init, c_init});
+
+    auto run = [&](const ov::element::Type precision) {
+        ov::Core core;
+        auto request = core.compile_model(model, get_engine_gpu_device_name(), ov::hint::inference_precision(precision)).create_infer_request();
+        std::vector<std::vector<float>> res;
+        for (const size_t len : {size_t{6}, size_t{3}, size_t{6}}) {
+            ov::Tensor s(et, ov::Shape{1, len, I});
+            std::fill_n(s.data<float>(), s.get_size(), 0.5f);
+            ov::Tensor h(et, ov::Shape{1, 1, H});
+            std::fill_n(h.data<float>(), h.get_size(), 0.1f);
+            request.set_input_tensor(0, s);
+            request.set_input_tensor(1, h);
+            request.set_input_tensor(2, h);
+            EXPECT_NO_THROW(request.infer());
+            for (size_t i = 0; i < 2; ++i) {
+                const auto out = request.get_output_tensor(i);
+                EXPECT_EQ(out.get_shape(), (ov::Shape{1, 1, H}));
+                res.emplace_back(out.data<float>(), out.data<float>() + out.get_size());
+            }
+        }
+        return res;
+    };
+    const auto f32_res = run(ov::element::f32);
+    ASSERT_EQ(f32_res.size(), 6u);
+    // the same input gives the same output for the first and the third run
+    EXPECT_EQ(f32_res[0], f32_res[4]);
+    EXPECT_EQ(f32_res[1], f32_res[5]);
+    // the f16 pipeline (conversion nodes between the loop and the Result) agrees within half precision
+    const auto f16_res = run(ov::element::f16);
+    ASSERT_EQ(f16_res.size(), f32_res.size());
+    for (size_t i = 0; i < f32_res.size(); ++i) {
+        for (size_t j = 0; j < f32_res[i].size(); ++j) {
+            EXPECT_NEAR(f32_res[i][j], f16_res[i][j], 2e-2f) << "run " << i << " element " << j;
+        }
+    }
 }
