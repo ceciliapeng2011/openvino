@@ -139,17 +139,29 @@ struct perf_counter_hash {
         seed = hash_combine(seed, static_cast<std::underlying_type<instrumentation::pipeline_stage>::type>(k.stage));
         seed = hash_combine(seed, static_cast<int>(k.cache_hit));
         seed = hash_combine(seed, k.iteration_num);
-        for (const auto& layout : k.network_input_layouts) {
+        for (const auto& layout : k.network_input_layouts) {  // a layout recorded before the shape inference of the primitive finished can still be dynamic
+            if (layout.is_dynamic()) {
+                seed = hash_combine(seed, static_cast<int64_t>(-1));
+                continue;
+            }
             for (auto& d : layout.get_shape()) {
                 seed = hash_combine(seed, d);
             }
         }
-        for (const auto& layout : k.input_layouts) {
+        for (const auto& layout : k.input_layouts) {  // a layout recorded before the shape inference of the primitive finished can still be dynamic
+            if (layout.is_dynamic()) {
+                seed = hash_combine(seed, static_cast<int64_t>(-1));
+                continue;
+            }
             for (auto& d : layout.get_shape()) {
                 seed = hash_combine(seed, d);
             }
         }
-        for (const auto& layout : k.output_layouts) {
+        for (const auto& layout : k.output_layouts) {  // a layout recorded before the shape inference of the primitive finished can still be dynamic
+            if (layout.is_dynamic()) {
+                seed = hash_combine(seed, static_cast<int64_t>(-1));
+                continue;
+            }
             for (auto& d : layout.get_shape()) {
                 seed = hash_combine(seed, d);
             }
