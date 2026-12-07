@@ -118,7 +118,11 @@ resolve_ir_dir() {
 # Strictly use upstream OpenVINO shared libraries only (no downstream repo paths)
 export LD_LIBRARY_PATH="$OV_BIN_DIR"
 if [[ "${DEVICE^^}" == "GPU" ]]; then
-  export OV_GPU_DISABLE_RUNTIME_BUFFER_FUSING=1
+  if [[ "${KEEP_RUNTIME_BUFFER_FUSING:-0}" == "1" ]]; then
+    unset OV_GPU_DISABLE_RUNTIME_BUFFER_FUSING  # fusing enabled (needed on the unified_pool branch)
+  else
+    export OV_GPU_DISABLE_RUNTIME_BUFFER_FUSING=1
+  fi
 fi
 
 run_single_task() {
