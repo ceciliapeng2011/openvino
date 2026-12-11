@@ -429,6 +429,9 @@ PartialUploadDesc try_prepare_partial_upload(cldnn::engine& engine,
     auto upload_layout = cldnn::layout(desc.upload_shape, out_dtype, const_format);
     // EXPERIMENT MOE_OTD_SLOT_ALLOC=host|shared: allocate the routed weight slots host-accessible instead of usm_device
     auto slot_alloc_type = engine.get_preferred_memory_allocation_type();
+    if (const char* into = std::getenv("MOE_OTD_PACK_INTO_SLOT"); into && std::atoi(into) != 0 && engine.supports_allocation(cldnn::allocation_type::usm_host)) {
+        slot_alloc_type = cldnn::allocation_type::usm_host;  // the pack file is read straight into the slots
+    }
     if (const char* v = std::getenv("MOE_OTD_SLOT_ALLOC")) {
         if (std::string(v) == "host" && engine.supports_allocation(cldnn::allocation_type::usm_host)) {
             slot_alloc_type = cldnn::allocation_type::usm_host;
