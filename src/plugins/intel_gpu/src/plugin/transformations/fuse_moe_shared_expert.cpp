@@ -156,7 +156,7 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
     auto moe_reshaped_m = optional<ov::op::v1::Reshape>({moe_converted_m, any_input()}, consumers_count(1));
 
     const auto make_weights_block = [] {
-        return std::make_shared<CompressedWeightsBlock>(std::vector<ov::element::Type>{ov::element::u4, ov::element::i4, ov::element::u8, ov::element::i8},
+        return std::make_shared<CompressedWeightsBlock>(std::vector<ov::element::Type>{ov::element::u4, ov::element::i4, ov::element::u8, ov::element::i8, ov::element::u3},
                                                         std::set<size_t>{2});
     };
     auto shared_gate_block = make_weights_block();
@@ -237,17 +237,26 @@ FuseMOECompressedSharedExpert::FuseMOECompressedSharedExpert() {
                                      w_shape[2] == config.group_size && s_shape == ov::Shape{w_shape[0], w_shape[1], 1};
             const bool same_types = weights->get_output_element_type(0) == moe->get_input_element_type(shared.routed_idx) &&
                                     scale->get_output_element_type(0) == moe->get_input_element_type(shared.routed_idx + 1);
-            // A symmetric GEMM has a dynamic-typed placeholder instead of the zero point.
+            // A symmetric GEMM has a dynamic-typed placeholder instead of the zero point. A zero point of the routed
+            // experts that is shared by all of them (one element) is matched by one element of the shared expert too.
             const auto& routed_zp_type = moe->get_input_element_type(shared.routed_idx + 2);
+            const auto& routed_zp_shape = moe->get_input_partial_shape(shared.routed_idx + 2);
+            const bool routed_zp_scalar = routed_zp_shape.is_static() && ov::shape_size(routed_zp_shape.to_shape()) == 1;
             const bool has_zp = zp->get_output_element_type(0) != ov::element::dynamic;
+            const bool zp_scalar = has_zp && ov::shape_size(zp->get_output_shape(0)) == 1;
             const bool same_zp = has_zp == (routed_zp_type != ov::element::dynamic) &&
-                                 (!has_zp || (zp->get_output_shape(0) == s_shape && zp->get_output_element_type(0) == routed_zp_type));
+                                 (!has_zp || (zp->get_output_element_type(0) == routed_zp_type &&
+                                              (routed_zp_scalar ? zp_scalar : zp->get_output_shape(0) == s_shape)));
             if (!same_layout || !same_types || !same_zp) {
                 return false;
             }
             new_inputs.push_back(view(weights, w_shape));
             new_inputs.push_back(view(scale, s_shape));
-            if (has_zp) {
+            if (has_zp && zp_scalar) {
+                // One zero point for the whole matrix, as the routed experts have it: no leading dimension
+                ov::copy_runtime_info(weights, zp);
+                new_inputs.push_back(zp);
+            } else if (has_zp) {
                 new_inputs.push_back(view(zp, s_shape));
             } else {
                 ov::copy_runtime_info(weights, zp);
