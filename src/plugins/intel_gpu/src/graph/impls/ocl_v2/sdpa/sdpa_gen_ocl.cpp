@@ -347,9 +347,27 @@ bool solve_xe2_pa_prefill_tiling(gpu_arch arch, size_t d_max, size_t vd_max, sdp
 // Xe2 PA MIXED at d_max 128 / 256 / 512: 16-key x 32-query subgroup tiles with 256 GRF, so each K / V cache tile a
 // subgroup dequantizes serves 32 queries. 8 x 2 subgroups, or 16 x 1 at d_max 512 and at d_max 256 with few_heads
 // ("Paged-attention MIXED tiling" in the docs).
-bool solve_xe2_pa_mixed_tiling(gpu_arch arch, size_t d_max, size_t vd_max, bool few_heads, sdpa_ocl_config_t& config) {
+bool solve_xe2_pa_mixed_tiling(gpu_arch arch, size_t d_max, size_t vd_max, bool few_heads, bool igpu_f16_cache, sdpa_ocl_config_t& config) {
     sdpa_ocl_config_t mixed;
     mixed.subgroup_size = static_cast<int>(get_subgroup_size(arch));
+    if (d_max == 128 && igpu_f16_cache) {
+        // Integrated GPU, f16 cache, long context (chunked prefill of Muse-Glimmer 32 Q / 2 KV heads on PTL): the 128 x 64
+        // workgroup at 256 GRF reaches only ~8.5 TFLOPS once the KV of one head exceeds the L3 (~16 MiB, context > 16K).
+        // A 64-key x 64-query workgroup (16 x 16 subgroup tiles, 4 x 4 subgroups) at the default 128 GRF reaches ~13 TFLOPS
+        // there (+50%) and keeps ~21 TFLOPS when the KV fits the cache. Same settings as the KQ override path (no
+        // prefetch / wide reads, MICRO_MATH on), whose result matches the 8 x 2 tiling to f16 rounding.
+        mixed.kq_sg_tile_keys = 16;
+        mixed.kq_sg_tile_queries = 16;
+        mixed.kq_sg_per_wg_keys = 4;
+        mixed.kq_sg_per_wg_queries = 4;
+        mixed.large_grf = false;
+        if (solve_sv_split(mixed, vd_max) && tiling_fits_device(arch, d_max, mixed)) {
+            config = mixed;
+            return true;
+        }
+        mixed = sdpa_ocl_config_t{};
+        mixed.subgroup_size = static_cast<int>(get_subgroup_size(arch));
+    }
     mixed.kq_sg_tile_keys = 16;
     mixed.kq_sg_tile_queries = 32;
     mixed.large_grf = true;
@@ -395,6 +413,7 @@ struct tiling_request {
     size_t vd_max = 0;
     tiling_stage stage = tiling_stage::base;
     bool few_heads = false;     // PA MIXED: a 256-token chunk fills one wave (make_problem())
+    bool igpu_f16_cache = false;  // PA MIXED: integrated GPU with an f16 cache (solve_xe2_pa_mixed_tiling())
     bool many_heads = false;    // PA MIXED: Xe3p's 128-query workgroups pay off (sdpa_ocl_pa_mixed_many_heads())
     plain_prefill_shape shape;  // plain SDPA
 };
@@ -662,7 +681,7 @@ bool solve_xe2_tiling(gpu_arch arch, const tiling_request& r, sdpa_ocl_config_t&
     case tiling_stage::pa_prefill:
         return solve_xe2_pa_prefill_tiling(arch, r.d_max, r.vd_max, config);
     case tiling_stage::pa_mixed:
-        return solve_xe2_pa_mixed_tiling(arch, r.d_max, r.vd_max, r.few_heads, config);
+        return solve_xe2_pa_mixed_tiling(arch, r.d_max, r.vd_max, r.few_heads, r.igpu_f16_cache, config);
     case tiling_stage::plain_prefill:
         return solve_xe2_plain_mirror_tiling(arch, r.d_max, r.vd_max, shape, config) ||
                solve_xe2_plain_prefill_d64_tiling(arch, r.d_max, r.vd_max, shape, config) ||
@@ -1388,6 +1407,7 @@ sdpa_ocl_problem make_problem(const kernel_impl_params& params, bool is_prefill,
     }
     r.few_heads = few_heads;
     r.many_heads = many_heads;
+    r.igpu_f16_cache = is_pa && !is_prefill && !comp_mixed && info.dev_type == device_type::integrated_gpu;
     r.shape = plain_shape;
     p.tiling = choose_config(info.arch, r);
     return p;
