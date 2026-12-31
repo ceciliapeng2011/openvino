@@ -44,6 +44,7 @@ struct sdpa_ocl_config_t {
     int wide_reads = 0;                // PA PREFILL wide K (1) / V (2) / Q_slm (4) reads (add_tensor_block_io_jit())
     bool mixed_prefetch_v = false;     // PA MIXED u4 V page prefetch (add_pa_page_read_jit())
     bool mixed_prefetch_k = false;     // PA MIXED u4 K page prefetch (add_pa_page_read_jit())
+    int mixed_pf_l3 = 0;               // PA MIXED f16 K/V L3 prefetch distance in key tiles, 0 = off (add_pa_page_read_jit())
     bool hpg_pa_prefill = false;       // the xe_hpg PA PREFILL kernel, sdpa_ocl_hpg_pa_prefill.cl (hpg_pa_prefill_tiling())
     bool noncausal_kq_branch = false;  // plain non-causal PREFILL CAUSAL_TILE_SKIP (add_prefill_pipeline_jit())
     bool plain_decode = false;         // plain-SDPA decode tiling: the PREFILL loop flags above apply to that stage too
@@ -361,6 +362,9 @@ bool solve_xe2_pa_mixed_tiling(gpu_arch arch, size_t d_max, size_t vd_max, bool 
         mixed.kq_sg_per_wg_keys = 4;
         mixed.kq_sg_per_wg_queries = 4;
         mixed.large_grf = false;
+        // Past ~16K keys one KV head no longer fits the L3 and the kernel stalls on L3 misses (70% XVE stalled, 40% L3
+        // miss at 64K): prefetching the K / V rows two key tiles ahead removes the misses.
+        mixed.mixed_pf_l3 = 2;
         if (solve_sv_split(mixed, vd_max) && tiling_fits_device(arch, d_max, mixed)) {
             config = mixed;
             return true;
@@ -855,6 +859,7 @@ void read_kq_override(sdpa_ocl_config_t& config) {
     config.wide_reads = 0;
     config.mixed_prefetch_v = false;
     config.mixed_prefetch_k = false;
+    config.mixed_pf_l3 = 0;
     config.noncausal_kq_branch = false;
     config.plain_decode = false;
     config.causal_skip_off = false;
@@ -1845,6 +1850,7 @@ void add_pa_page_read_jit(JitConstants& jit, const jit_inputs& in) {
     const int prefetch_v = (!u4 || p.tiling.mixed_prefetch_v) ? 1 : 0;
     const int prefetch_k = (u4 && p.tiling.mixed_prefetch_k) ? 1 : 0;
     jit.make("PA_MIXED_PREFETCH_V", (page_mixed && v_pa_2d_i8) ? env_int("SDPA_OCL_MIXED_PREFETCH_V", prefetch_v) : 0);
+    jit.make("PA_MIXED_PF_L3", (in.is_pa && !in.is_prefill) ? env_int("SDPA_OCL_MIXED_PF_L3", p.tiling.mixed_pf_l3) : 0);
     jit.make("PA_MIXED_PREFETCH_K", (page_mixed && k_pa_2d_i8) ? env_int("SDPA_OCL_MIXED_PREFETCH_K", prefetch_k) : 0);
 }
 

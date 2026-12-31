@@ -11,7 +11,7 @@
 #endif
 
 float __builtin_IB_atomic_max_local_f32(__local float *, float);
-#if PREFETCH_V_L3 && !defined(GPU_OCL_TILE_OPS_H)
+#if (PREFETCH_V_L3 || PA_MIXED_PF_L3) && !defined(GPU_OCL_TILE_OPS_H)
 // tile_ops.cl's LSC prefetch builtin, cache control as uint: a batch can hold several sdpa_ocl kernels and the macros are
 // #undef'd between them, so an enum here could not be guarded against redefinition; a repeated prototype is legal.
 extern void __builtin_IB_lsc_prefetch_global_uchar(const __global uchar *base, int immElemOff, uint cacheOpt);
@@ -730,6 +730,19 @@ KERNEL(sdpa_ocl)(OPTIONAL_SHAPE_INFO_ARG
         uint v_blk[sv_key_blocks];
         if (from_cache)
             FUNC_CALL(pa_v_pages)(v_blk, block_indices, base_block_index, k0, k, (int)lane);
+    #if PF_L3_ON
+        {
+            const int pf_k0 = k0 + PA_MIXED_PF_L3 * kq_wg_tile_keys;
+        #if PA_CUR_KV_F16
+            const int pf_limit = past_len;
+        #else
+            const int pf_limit = k;
+        #endif
+            if (from_cache && pf_k0 < pf_limit)
+                FUNC_CALL(pa_kv_prefetch_l3)(K, V, block_indices, base_block_index, pf_k0, pf_limit, b0_kv,
+                                             (int)get_sub_group_id());
+        }
+    #endif
     #if PA_MIXED_PREFETCH_V
         if (from_cache)
             FUNC_CALL(pa_v_tile_prefetch)(V, v_blk, k0, k, dv, sg_j0_sv, b0_kv);

@@ -270,6 +270,14 @@
 #endif
 
 // MIXED u4 / i8 cache page prefetches, set by the host (add_pa_page_read_jit()): they warm up the 8-bit page reads.
+#ifndef PA_MIXED_PF_L3
+#  define PA_MIXED_PF_L3 0
+#endif
+#if PA_MIXED_PF_L3 && IS_PA_MIXED && !IS_PA_KV_COMPRESSED
+#  define PF_L3_ON 1
+#else
+#  define PF_L3_ON 0
+#endif
 #ifndef PA_MIXED_PREFETCH_V
 #  define PA_MIXED_PREFETCH_V 0
 #endif

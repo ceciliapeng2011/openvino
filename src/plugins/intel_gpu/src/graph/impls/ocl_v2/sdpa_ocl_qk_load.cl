@@ -574,6 +574,32 @@ SDPA_OCL_INLINE void FUNC(pa_k_tile_q_b2d)(__private ushort8 *k_raw, __private u
 }
 #endif
 
+#if PF_L3_ON
+// L3 prefetch of the K and V rows of the key tile starting at kf (a later tile than the one being computed): one 256 B
+// line per lane, dealt over the workgroup. f16 cache only (a row is PA_K_ROW_ELEMS contiguous elements).
+SDPA_OCL_INLINE void FUNC(pa_kv_prefetch_l3)(const __global KEY_DATA_T *K, const __global VAL_DATA_T *V,
+                                             const __global INPUT3_TYPE *block_indices, const uint base_block_index,
+                                             const int kf, const int limit, const size_t b0_kv, const int sg_i) {
+    const int k_lines = (PA_K_ROW_ELEMS * (int)sizeof(KEY_DATA_T) + 255) / 256;
+    const int v_lines = (PA_V_ROW_ELEMS * (int)sizeof(VAL_DATA_T) + 255) / 256;
+    const int n_k = k_lines * kq_wg_tile_keys;
+    const int n_all = n_k + v_lines * kq_wg_tile_keys;
+    for (int i = sg_i * SUBGROUP_SIZE + (int)get_sub_group_local_id(); i < n_all; i += sg_per_wg * SUBGROUP_SIZE) {
+        const bool is_k = i < n_k;
+        const int j = is_k ? i : i - n_k;
+        const int lpr = is_k ? k_lines : v_lines;
+        const int row = kf + j / lpr;
+        if (row < limit) {
+            const uint page = block_indices[base_block_index + row / PAGED_ATTENTION_BLOCK_SIZE];
+            const int r = row % PAGED_ATTENTION_BLOCK_SIZE;
+            const __global uchar *base = is_k ? (const __global uchar *)(K + PA_K_PAGE_OFF(page, b0_kv) + (size_t)r * PA_K_ROW_ELEMS)
+                                              : (const __global uchar *)(V + PA_V_PAGE_OFF(page, b0_kv) + (size_t)r * PA_V_ROW_ELEMS);
+            __builtin_IB_lsc_prefetch_global_uchar(base + (j % lpr) * 256, 0, 2u);
+        }
+    }
+}
+#endif
+
 #if PA_MIXED_PREFETCH_K
 // The subgroup's K cache pages, whole data rows, prefetched when the key tile starts (pa_k_tile_q_b2d() reads a page in
 // 16-byte windows, one per depth-tile pair).
