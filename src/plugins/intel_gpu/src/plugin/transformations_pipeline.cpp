@@ -22,6 +22,7 @@
 #include "intel_gpu/runtime/itt.hpp"
 #include "intel_gpu/primitives/paged_attention.hpp"
 #include "intel_gpu/op/fully_connected_compressed.hpp"
+#include "intel_gpu/runtime/utils.hpp"
 #include "intel_gpu/op/indirect_sdpa.hpp"
 #include "intel_gpu/op/sdpa.hpp"
 #include "intel_gpu/op/read_value.hpp"
@@ -675,6 +676,44 @@ public:
 };
 
 namespace {
+
+// A FullyConnectedCompressed with u4 weights and a constant f16 zero point that has fractional values, and a dynamic input: the
+// s8 dynamic quantization of its prefill (many tokens) is possible by splitting the zero point into an integer part (oneDNN s8 GEMM)
+// and a residual term (prepare_quantization / fully_connected_onednn). Mirrors the conditions of that graph pass.
+bool is_fractional_f16_zp_fc_for_s8_split(const ov::intel_gpu::op::FullyConnectedCompressed& fc) {
+    if (!ov::intel_gpu::is_frac_zp_dq_enabled() || fc.get_input_size() != 5 || fc.get_input_element_type(1) != ov::element::u4 ||
+        fc.get_input_element_type(4) != ov::element::f16 || fc.get_input_element_type(3) != ov::element::f16 || !fc.get_input_partial_shape(0).is_dynamic() ||
+        !fc.get_transpose_b() || fc.get_transpose_b_scale() != fc.get_transpose_b_zp() || fc.get_weights_layout() != ov::intel_gpu::op::FcWeightsLayout::NK) {
+        return false;
+    }
+    const auto& w_shape = fc.get_input_partial_shape(1);
+    const auto& s_shape = fc.get_input_partial_shape(3);
+    const auto& z_shape = fc.get_input_partial_shape(4);
+    if (!w_shape.is_static() || w_shape.size() != 2 || !s_shape.is_static() || s_shape.size() != 2 || s_shape != z_shape) {
+        return false;
+    }
+    const size_t n = w_shape[0].get_length();
+    const size_t k = w_shape[1].get_length();
+    const bool n_major = fc.get_transpose_b_zp();
+    const size_t rows = s_shape[n_major ? 0 : 1].get_length();
+    const size_t groups = s_shape[n_major ? 1 : 0].get_length();
+    if (rows != n || groups < 2 || groups % 2 != 0 || n % 8 != 0 || k % groups != 0 || (k / groups) % 16 != 0) {
+        return false;
+    }
+    auto zp = ov::as_type_ptr<ov::op::v0::Constant>(fc.get_input_node_shared_ptr(4));
+    if (!zp) {
+        return false;
+    }
+    const auto* data = zp->get_data_ptr<ov::float16>();
+    const size_t cnt = ov::shape_size(zp->get_shape());
+    for (size_t i = 0; i < cnt; i++) {
+        const float v = static_cast<float>(data[i]);
+        if (v != std::floor(v)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 bool skip_constant_precision_preservation(const std::shared_ptr<const ov::Node>& node,
                                           const std::unordered_set<const ov::Node*>& sincos_constants) {
@@ -2310,7 +2349,8 @@ void TransformationsPipeline::apply(std::shared_ptr<ov::Model> func) {
 
                 bool has_wzp = root->get_input_size() > 4;
 
-                if (has_wzp && !cldnn::one_of(root->get_input_element_type(4), {ov::element::i8, ov::element::u8, ov::element::i4, ov::element::u4})) {
+                if (has_wzp && !cldnn::one_of(root->get_input_element_type(4), {ov::element::i8, ov::element::u8, ov::element::i4, ov::element::u4}) &&
+                    !is_fractional_f16_zp_fc_for_s8_split(*fc)) {
                     GPU_DEBUG_TAGGED(TRACE, "dynquan")
                         << root->get_friendly_name() << " turned off: unsupported weight zp type " << root->get_input_element_type(4) << std::endl;
                     return true;

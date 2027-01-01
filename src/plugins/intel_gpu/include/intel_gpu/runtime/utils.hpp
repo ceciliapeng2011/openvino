@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <initializer_list>
 #include <sstream>
 #include <stdexcept>
@@ -16,6 +18,17 @@
 
 #include "openvino/core/except.hpp"
 #include "openvino/util/common_util.hpp"
+
+namespace ov::intel_gpu {
+
+/// Dynamic quantization (s8 activations) of FCs with fractional f16 weight zero points (split into an integer zero point plus a
+/// residual term for large M). On by default; OV_GPU_FRAC_ZP_DQ=0 turns it off.
+inline bool is_frac_zp_dq_enabled() {
+    const char* env = std::getenv("OV_GPU_FRAC_ZP_DQ");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+}  // namespace ov::intel_gpu
 
 namespace cldnn {
 

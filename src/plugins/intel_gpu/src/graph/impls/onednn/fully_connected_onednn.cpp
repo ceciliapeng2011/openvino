@@ -14,8 +14,11 @@
 #include <oneapi/dnnl/dnnl.hpp>
 
 #include <algorithm>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <cmath>
+#include <tuple>
 namespace cldnn {
 namespace onednn {
 
@@ -103,8 +106,36 @@ struct fully_connected_onednn : typed_primitive_onednn_impl<fully_connected> {
     using parent::parent;
 
     // static_sbzp when prepare_quantization replaced a floating-point zero point by zp * scale
-    static dnnl::quantization_mode get_weights_quantization_mode(const fully_connected& prim) {
-        return prim.decompression_zero_point_after_scale ? dnnl::quantization_mode::static_sbzp : dnnl::quantization_mode::static_sazp;
+    // static_sazp for the integer zero point of the fractional zero point split (s8 activations)
+    static dnnl::quantization_mode get_weights_quantization_mode(const fully_connected& prim, bool integer_zp = false) {
+        return (prim.decompression_zero_point_after_scale && !integer_zp) ? dnnl::quantization_mode::static_sbzp : dnnl::quantization_mode::static_sazp;
+    }
+
+    // Index of the dependency holding the integer zero point (the residual follows it) of the fractional zero point split
+    static int get_split_zp_idx(const fully_connected& prim) {
+        int idx = prim.bias.is_valid() ? 2 : 1;
+        idx += prim.decompression_scale.is_valid() + prim.decompression_zero_point.is_valid() + prim.activation_scale.is_valid() +
+               prim.activation_zero_point.is_valid() + prim.activation_precomputed_reduction.is_valid();
+        return idx + 1;
+    }
+
+    // s8 [K, groups] matrix of ones in the rows of each K group: the s8 x s8 GEMM with it sums the activations of every group
+    static memory::ptr get_group_sum_matrix(engine& engine, size_t K, size_t G) {
+        static std::mutex mtx;
+        static std::map<std::tuple<const void*, size_t, size_t>, memory::ptr> cache;
+        std::lock_guard<std::mutex> lock(mtx);
+        auto& mem = cache[std::make_tuple(static_cast<const void*>(&engine), K, G)];
+        if (!mem) {
+            mem = engine.allocate_memory(layout(ov::PartialShape{static_cast<int64_t>(K), static_cast<int64_t>(G)}, data_types::i8, format::bfyx), false);
+            mem_lock<int8_t, mem_lock_type::write> ptr{mem, engine.get_service_stream()};
+            const size_t gs = K / G;
+            for (size_t k = 0; k < K; k++) {
+                for (size_t g = 0; g < G; g++) {
+                    ptr[k * G + g] = (k / gs == g) ? 1 : 0;
+                }
+            }
+        }
+        return mem;
     }
 
     DECLARE_OBJECT_TYPE_SERIALIZATION(cldnn::onednn::fully_connected_onednn)
@@ -114,7 +145,87 @@ private:
     dnnl::memory::data_type _ds_data_type;
     dnnl::memory::data_type _dzp_data_type;
 
+    // Fractional zero point split (s8 activations, see fully_connected::decompression_zp_int): a temporary tensor is first set to the
+    // residual -sum_g(x_g) * E[g, :] by two small GEMMs, [C = x * S (s8 x s8 -> f16 with the activation scale)] and [T = C * E (f16)], and
+    // the main GEMM with the integer zero point adds T to its result with a binary add post-op (a separate tensor: the destination may
+    // hold an operand of a fused in-place post-op).
+    bool _split = false;
+    dnnl::matmul _corr_c;
+    dnnl::matmul _corr_e;
+    dnnl::memory::desc _corr_c_src_md, _corr_c_dst_md, _corr_e_wei_md, _corr_e_dst_md, _corr_add_md;
+    data_types _corr_out_dt = data_types::f16;
+    memory::ptr _corr_sum_matrix;
+    int _split_zp_idx = 0;
+    size_t _corr_M = 0, _corr_K = 0, _corr_G = 0, _corr_N = 0;
+    std::unordered_map<uint32_t, std::unordered_map<int, dnnl::memory>> _corr_c_args, _corr_e_args;
+    std::unordered_map<uint32_t, dnnl::memory> _corr_add_args;
+
+    void make_corr_arguments(fully_connected_inst& instance) {
+        const auto net_id = instance.get_network().get_id();
+        const auto& intermediates = instance.get_intermediates_memories();
+        OPENVINO_ASSERT(!intermediates.empty(), "[GPU] ", instance.id(), ": missing intermediate buffer of the fractional zero point split");
+        OPENVINO_ASSERT(intermediates.size() >= 2);
+        auto c_mem = intermediates[intermediates.size() - 2]->get_onednn_memory(_corr_c_dst_md, 0);
+
+        std::unordered_map<int, dnnl::memory> a1;
+        a1.insert({DNNL_ARG_SRC, instance.input_memory(0).get_onednn_memory(_corr_c_src_md, 0)});
+        a1.insert({DNNL_ARG_WEIGHTS, _corr_sum_matrix->get_onednn_memory(dnnl::memory::desc({static_cast<dnnl::memory::dim>(_corr_K), static_cast<dnnl::memory::dim>(_corr_G)},
+                                                                                         dnnl::memory::data_type::s8, dnnl::memory::format_tag::ab), 0)});
+        a1.insert({DNNL_ARG_DST, c_mem});
+        const auto act_scale_idx = get_split_zp_idx(*instance.get_impl_params()->typed_desc<fully_connected>()) - 1;
+        auto act_scale_mem = instance.dep_memory_ptr(act_scale_idx);
+        a1.insert({DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC,
+                   act_scale_mem->get_onednn_memory(onednn::layout_to_memory_desc_flatten(act_scale_mem->get_layout(), dnnl::memory::format_tag::ab), 0)});
+        _corr_c_args[net_id] = std::move(a1);
+
+        std::unordered_map<int, dnnl::memory> a2;
+        a2.insert({DNNL_ARG_SRC, c_mem});
+        a2.insert({DNNL_ARG_WEIGHTS, instance.dep_memory_ptr(_split_zp_idx + 1)->get_onednn_memory(_corr_e_wei_md, 0)});
+        a2.insert({DNNL_ARG_DST, intermediates.back()->get_onednn_memory(_corr_e_dst_md, 0)});
+        _corr_e_args[net_id] = std::move(a2);
+        _corr_add_args[net_id] = intermediates.back()->get_onednn_memory(_corr_add_md, 0);
+    }
+
 protected:
+    void set_arguments_impl(fully_connected_inst& instance) override {
+        parent::set_arguments_impl(instance);
+        if (_split && !instance.can_be_optimized()) {
+            make_corr_arguments(instance);
+        }
+    }
+
+    void set_arguments_impl(fully_connected_inst& instance, kernel_arguments_data& args) override {
+        parent::set_arguments_impl(instance, args);
+        if (_split && !instance.can_be_optimized()) {
+            make_corr_arguments(instance);
+        }
+    }
+
+    event::ptr execute_impl(const std::vector<event::ptr>& events, fully_connected_inst& instance) override {
+        if (_split && !instance.can_be_optimized()) {
+            auto& network = instance.get_network();
+            auto& stream = network.get_stream();
+            const auto net_id = network.get_id();
+            _args[net_id][DNNL_ARG_ATTR_MULTIPLE_POST_OP(0) | DNNL_ARG_SRC_1] = _corr_add_args[net_id];
+            try {
+                _corr_c.execute(stream.get_onednn_stream(), _corr_c_args[net_id]);
+                _corr_e.execute(stream.get_onednn_stream(), _corr_e_args[net_id]);
+            } catch (dnnl::error& err) {
+                OPENVINO_THROW("[", instance.id(), "] ", err.what());
+            }
+        }
+        return parent::execute_impl(events, instance);
+    }
+
+    std::vector<BufferDescriptor> get_internal_buffer_descs(const kernel_impl_params& params) const override {
+        auto descs = parent::get_internal_buffer_descs(params);
+        if (_split) {
+            descs.emplace_back(_corr_M * _corr_G * 2, cldnn::data_types::u8);
+            descs.emplace_back(_corr_M * _corr_N, _corr_out_dt);
+        }
+        return descs;
+    }
+
     std::unique_ptr<primitive_impl> clone() const override {
         return std::make_unique<fully_connected_onednn>(*this);
     }
@@ -180,6 +291,14 @@ protected:
         }
 
         configure_post_ops_arguments(instance, args);
+        if (_split) {
+            // the binary add post-op takes slot 0: shift the arguments of the fused post-ops
+            std::unordered_map<int, dnnl::memory> shifted;
+            for (auto& a : args) {
+                shifted.insert({a.first >= DNNL_ARG_ATTR_MULTIPLE_POST_OP_BASE ? a.first + DNNL_ARG_ATTR_MULTIPLE_POST_OP_BASE : a.first, a.second});
+            }
+            args = std::move(shifted);
+        }
 
         const auto& prim = instance.get_impl_params()->typed_desc<fully_connected>();
         if (prim->compressed_weights) {
@@ -197,7 +316,7 @@ protected:
 
             if (prim->decompression_zero_point.is_valid()) {
                 auto decompression_zp_idx = idx++;
-                auto zp_mem = instance.dep_memory_ptr(decompression_zp_idx);
+                auto zp_mem = instance.dep_memory_ptr(_split ? _split_zp_idx : decompression_zp_idx);
                 dnnl::memory::desc desc = onednn::layout_to_memory_desc_flatten(zp_mem->get_layout(), dnnl::memory::format_tag::a);
                 args.insert({DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS, zp_mem->get_onednn_memory(desc)});
             }
@@ -437,10 +556,95 @@ public:
 #endif
     }
 
+    // oneDNN attributes of the main GEMM of the split: the binary add post-op (adds the residual tensor) goes first, then the fused post-ops
+    // (the indices of their arguments are shifted by one in get_arguments). The impl keeps the attributes without the sum.
+    // memory descriptor of the residual tensor T as the binary post-op operand: same dims as the destination of the main GEMM
+    static dnnl::memory::desc make_add_md(const kernel_impl_params& impl_params, size_t /*prim_input_size*/) {
+        const auto out_shape = impl_params.get_output_layout().get_shape();
+        OPENVINO_ASSERT(out_shape.size() >= 2 && out_shape.size() <= 3, "[GPU] fractional zero point split supports 2D and 3D output");
+        dnnl::memory::dims dims(out_shape.begin(), out_shape.end());
+        const auto fmt = dims.size() == 3 ? dnnl::memory::format_tag::abc : dnnl::memory::format_tag::ab;
+        return dnnl::memory::desc(dims, convert_data_type(impl_params.get_output_layout().data_type), fmt);
+    }
+
+    // dnnl::primitive_attr copies share the underlying object, so clone it through the C API
+    static std::shared_ptr<dnnl::primitive_attr> clone_attr(const dnnl::primitive_attr& attr) {
+        dnnl_primitive_attr_t c_attr = nullptr;
+        dnnl::error::wrap_c_api(dnnl_primitive_attr_clone(&c_attr, attr.get()), "could not clone primitive attributes");
+        return std::make_shared<dnnl::primitive_attr>(c_attr);
+    }
+
+    static std::shared_ptr<dnnl::primitive_attr> make_split_attr(const dnnl::primitive_attr& attr, const primitive_id& id, const dnnl::memory::desc& add_md) {
+        auto result = clone_attr(attr);
+        const dnnl::post_ops old_ops = attr.get_post_ops();
+        dnnl::post_ops new_ops;
+        new_ops.append_binary(dnnl::algorithm::binary_add, add_md);
+        for (int i = 0; i < old_ops.len(); i++) {
+            const auto kind = old_ops.kind(i);
+            if (kind == dnnl::primitive::kind::eltwise) {
+                dnnl::algorithm alg;
+                float alpha, beta;
+                old_ops.get_params_eltwise(i, alg, alpha, beta);
+                new_ops.append_eltwise(alg, alpha, beta);
+            } else if (kind == dnnl::primitive::kind::binary) {
+                dnnl::algorithm alg;
+                dnnl::memory::desc desc;
+                old_ops.get_params_binary(i, alg, desc);
+                new_ops.append_binary(alg, desc);
+            } else {
+                OPENVINO_THROW("[GPU] ", id, ": unsupported fused post-op of an FC with the fractional zero point split");
+            }
+        }
+        result->set_post_ops(new_ops);
+        return result;
+    }
+
+    void init_split(const fully_connected_node& arg, const kernel_impl_params& impl_params, engine& engine) {
+        const auto prim = impl_params.typed_desc<fully_connected>();
+        const auto in_layout = impl_params.get_input_layout(0);
+        OPENVINO_ASSERT(in_layout.is_static() && !in_layout.data_padding && one_of(impl_params.get_output_layout().data_type, {data_types::f16, data_types::f32}) &&
+                            !impl_params.get_output_layout().data_padding,
+                        "[GPU] ", arg.id(), ": fractional zero point split needs static unpadded s8 input and f16 / f32 output");
+        _split = true;
+        _split_zp_idx = get_split_zp_idx(*prim);
+        const auto e_layout = arg.get_dependency(_split_zp_idx + 1).get_output_layout();
+        _corr_G = static_cast<size_t>(e_layout.get_dim(0));
+        _corr_N = static_cast<size_t>(e_layout.get_dim(1));
+        const auto in_shape = in_layout.get_shape();
+        _corr_K = in_shape.back();
+        _corr_M = ov::shape_size(in_shape) / _corr_K;
+        _corr_sum_matrix = get_group_sum_matrix(engine, _corr_K, _corr_G);
+
+        using dt = dnnl::memory::data_type;
+        using ft = dnnl::memory::format_tag;
+        const dnnl::memory::dim M = _corr_M, K = _corr_K, G = _corr_G, N = _corr_N;
+        _corr_c_src_md = dnnl::memory::desc({M, K}, dt::s8, ft::ab);
+        _corr_c_dst_md = dnnl::memory::desc({M, G}, dt::f16, ft::ab);
+        const dnnl::memory::desc c_wei_md({K, G}, dt::s8, ft::ab);
+        _corr_e_wei_md = dnnl::memory::desc({G, N}, dt::f16, ft::ab);
+        _corr_e_dst_md = dnnl::memory::desc({M, N}, convert_data_type(impl_params.get_output_layout().data_type), ft::ab);
+        _corr_out_dt = impl_params.get_output_layout().data_type;
+        _corr_add_md = make_add_md(impl_params, prim->input_size);
+
+        auto& onednn_engine = engine.get_onednn_engine();
+        dnnl::primitive_attr c_attr;
+        const auto& act_scale_layout = impl_params.input_layouts[get_split_zp_idx(*prim) - 1];
+        c_attr.set_scales(DNNL_ARG_SRC, 3, dnnl::memory::dims{1, K}, convert_data_type(act_scale_layout.data_type));
+        _corr_c = dnnl::matmul(dnnl::matmul::primitive_desc(onednn_engine, _corr_c_src_md, c_wei_md, _corr_c_dst_md, c_attr));
+        _corr_e = dnnl::matmul(dnnl::matmul::primitive_desc(onednn_engine, dnnl::memory::desc({M, G}, dt::f16, ft::ab), _corr_e_wei_md, _corr_e_dst_md));
+    }
+
     static std::unique_ptr<primitive_impl> create(const fully_connected_node& arg, const kernel_impl_params& impl_params) {
         auto& engine = impl_params.prog->get_engine();
         const auto& config = impl_params.prog->get_config();
         auto attr = impl_params.attrs_onednn;
+        auto prim_for_split = impl_params.typed_desc<fully_connected>();
+        const bool split = prim_for_split->compressed_weights && prim_for_split->decompression_zp_int.is_valid() &&
+                           one_of(impl_params.get_input_layout(0).data_type, {data_types::i8, data_types::u8});
+        if (split) {
+            // a private copy of the (possibly shared) attributes
+            attr = clone_attr(*attr);
+        }
         // Attributes of dynamic nodes are not initialized with the user scratchpad mode, so set it here
         // to allocate the scratchpad from the plugin's memory pool. The attributes may be shared by concurrent
         // create() calls (async compilation and the synchronous fallback), so write only when needed.
@@ -466,7 +670,7 @@ public:
             const auto weight_rank = prim->weights_rank;
             OPENVINO_ASSERT(weight_rank <= 3, "Currently only weights with equal to or less than 3D is supported");
             int grouped = (1 << prim->input_size) - 1;
-            const auto qmode = get_weights_quantization_mode(*prim);
+            const auto qmode = get_weights_quantization_mode(*prim, split);
 
             if (prim->decompression_scale.is_valid()) {
                 auto decompression_scale_idx = ++idx;
@@ -482,7 +686,7 @@ public:
 
             if (prim->decompression_zero_point.is_valid()) {
                 auto decompression_zp_idx = ++idx;
-                auto dzp_layout = arg.get_dependency(decompression_zp_idx).get_output_layout();
+                auto dzp_layout = arg.get_dependency(split ? get_split_zp_idx(*prim) : decompression_zp_idx).get_output_layout();
                 dzp_data_type = convert_data_type(dzp_layout.data_type);
 
                 const auto params = get_fc_decompression_params(*prim, weights_layout, dzp_layout,
@@ -516,12 +720,16 @@ public:
 
 
             auto prim_desc = get_matmul_primitive_descriptor(impl_params, impl_params.prog->get_engine(),
-                                                             prim->input_size, prim->weights_rank, prim->bias.is_valid(), *attr);
+                                                             prim->input_size, prim->weights_rank, prim->bias.is_valid(),
+                                                             split ? *make_split_attr(*attr, arg.id(), make_add_md(impl_params, prim->input_size)) : *attr);
 
             auto prim_onednn = std::make_unique<fully_connected_onednn>(engine, config, attr, *prim_desc);
             prim_onednn->_ds_group_size = group_size;
             prim_onednn->_ds_data_type = ds_data_type;
             prim_onednn->_dzp_data_type = dzp_data_type;
+            if (split) {
+                prim_onednn->init_split(arg, impl_params, engine);
+            }
             return prim_onednn;
         }
         auto prim_desc =

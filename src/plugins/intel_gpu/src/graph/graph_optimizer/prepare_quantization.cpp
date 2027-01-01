@@ -588,8 +588,11 @@ static void use_zero_point_after_scale(fully_connected_node& fc_node, program& p
 #ifdef ENABLE_ONEDNN_FOR_GPU
     auto fc_prim = fc_node.get_primitive();
     // static_sbzp needs f16 / bf16 activations
+    // An FC with dynamically quantized (s8) activations is accepted only in the fractional zero point split mode (see below)
+    const bool dq_split = fc_prim->dynamic_quantized_activation && ov::intel_gpu::is_frac_zp_dq_enabled() && !fc_prim->dynamic_quantized_activation_zp &&
+                          !fc_prim->dynamic_quantized_precomputed_reduction && fc_prim->input_size <= 3;
     if (!fc_prim->compressed_weights || !fc_prim->decompression_scale.is_valid() || !fc_prim->decompression_zero_point.is_valid() ||
-        fc_prim->decompression_zero_point_after_scale || fc_prim->dynamic_quantized_activation) {
+        fc_prim->decompression_zero_point_after_scale || (fc_prim->dynamic_quantized_activation && !dq_split)) {
         return;
     }
 
@@ -606,10 +609,14 @@ static void use_zero_point_after_scale(fully_connected_node& fc_node, program& p
         return;
     }
 
-    const auto in_dt = fc_node.get_input_layout(0).data_type;
-    const auto wei_dt = fc_node.get_input_layout(1).data_type;
     const auto& scale_layout = scale_node.get_output_layout();
     const auto& zp_layout = zp_node.get_output_layout();
+    // activations of a dq_split FC are s8 in the program, the runtime may still feed them as f16 (skipped dynamic quantization)
+    const auto in_dt = dq_split ? scale_layout.data_type : fc_node.get_input_layout(0).data_type;
+    const auto wei_dt = fc_node.get_input_layout(1).data_type;
+    if (dq_split && (wei_dt != data_types::u4 || in_dt != data_types::f16 || !fc_node.get_input_layout(0).is_dynamic())) {
+        return;
+    }
     if (!one_of(in_dt, {data_types::f16, data_types::bf16}) || !one_of(wei_dt, {data_types::u4, data_types::i4, data_types::u8}) ||
         zp_layout.data_type != in_dt || scale_layout.data_type != in_dt) {
         return;
@@ -664,6 +671,10 @@ static void use_zero_point_after_scale(fully_connected_node& fc_node, program& p
     if (!(in_dt == data_types::f16 ? has_fractional_zp(ov::float16{}) : has_fractional_zp(ov::bfloat16{}))) {
         return;
     }
+    // The residual GEMM of the split mode takes K = groups, which oneDNN needs even
+    if (dq_split && (groups % 2 != 0 || rows % 8 != 0 || !fc_node.get_fused_primitives().empty())) {
+        return;
+    }
 
     // Write [N, groups] in fbyx, the layout the later reorder would produce, to avoid another copy
     auto out_layout = zp_layout;
@@ -696,6 +707,46 @@ static void use_zero_point_after_scale(fully_connected_node& fc_node, program& p
     auto& zp_after_scale_node = p.get_or_create(zp_after_scale_prim);
     p.get_inputs().push_back(&zp_after_scale_node);
     p.get_processing_order().insert(&fc_node, &zp_after_scale_node);
+
+    if (dq_split) {
+        // w = scale * (q - zp) = scale * (q - zi) - scale * zf with zi = round(zp), zf = zp - zi in [-0.5, 0.5] (zi is clamped to
+        // the u4 range, zf then is larger but the identity stays exact). s8 activations use the integer zi (u8) in oneDNN's
+        // static_sazp mode; the term -scale * zf * sum_K-group(x) is added with the residual E = -scale * zf [groups, N] (f16).
+        auto zi_layout = out_layout;
+        zi_layout.data_type = data_types::u8;
+        auto zi_mem = p.get_engine().allocate_memory(zi_layout, false);
+        layout e_layout(ov::PartialShape{static_cast<int64_t>(groups), static_cast<int64_t>(rows)}, data_types::f16, format::bfyx);
+        auto e_mem = p.get_engine().allocate_memory(e_layout, false);
+        {
+            mem_lock<ov::float16, mem_lock_type::read> scale_lock{scale_mem, stream};
+            mem_lock<ov::float16, mem_lock_type::read> zp_lock{zp_mem, stream};
+            mem_lock<uint8_t, mem_lock_type::write> zi_lock{zi_mem, stream};
+            mem_lock<ov::float16, mem_lock_type::write> e_lock{e_mem, stream};
+            const bool in_groups_major = !n_major || scale_layout.format == format::fbyx;
+            for (size_t n = 0; n < rows; n++) {
+                for (size_t g = 0; g < groups; g++) {
+                    const size_t i = in_groups_major ? (g * rows) + n : (n * groups) + g;
+                    const float zp = static_cast<float>(zp_lock[i]);
+                    const float zi = std::min(15.f, std::max(0.f, std::round(zp)));
+                    zi_lock[(g * rows) + n] = static_cast<uint8_t>(zi);
+                    e_lock[(g * rows) + n] = ov::float16(-(static_cast<float>(scale_lock[i]) * (zp - zi)));
+                }
+            }
+        }
+        auto zi_prim = std::make_shared<data>(zp_node.id() + "_int_" + fc_node.id(), zi_mem);
+        auto& zi_node = p.get_or_create(zi_prim);
+        auto e_prim = std::make_shared<data>(zp_node.id() + "_resid_" + fc_node.id(), e_mem);
+        auto& e_node = p.get_or_create(e_prim);
+        for (auto* n : {&zi_node, &e_node}) {
+            p.get_inputs().push_back(n);
+            p.get_processing_order().insert(&fc_node, n);
+            program::add_connection(*n, fc_node, 0);
+        }
+        auto fc_mut = std::const_pointer_cast<fully_connected>(fc_prim);
+        fc_mut->decompression_zp_int = input_info(zi_prim->id);
+        fc_mut->decompression_zp_resid = input_info(e_prim->id);
+    }
+
     fc_node.replace_dependency(zp_idx, zp_after_scale_node);  // removes the old zero point if it has no other user
     std::const_pointer_cast<fully_connected>(fc_prim)->decompression_zero_point_after_scale = true;
 #endif  // ENABLE_ONEDNN_FOR_GPU
