@@ -172,11 +172,20 @@ inline bool can_use_gqa_kernel(const kernel_impl_params& params, const PagedAtte
 
 // pa_small_q_opt.cl: query rows (tokens x heads of one KV group) handled by one subgroup, equal to the DPAS M tile.
 // A subgroup takes the rows of 8 / group size whole tokens; with a group size that does not divide 8 the rest are masked.
+// A group size above 8 (a multiple of 8) is split: a subgroup takes 8 heads of one token, group size / 8 subgroups per token.
 constexpr size_t gqa_multi_tokens_rows_per_sg = 8;
 
 inline size_t get_gqa_multi_tokens_per_sg(const kernel_impl_params& params) {
     const auto desc = params.typed_desc<paged_attention>();
-    return gqa_multi_tokens_rows_per_sg / (desc->heads_num / desc->kv_heads_num);
+    return std::max<size_t>(1, gqa_multi_tokens_rows_per_sg / (desc->heads_num / desc->kv_heads_num));
+}
+
+// Subgroups of a work-group that own query rows, for `tokens` new tokens of a subsequence
+inline size_t get_gqa_multi_tokens_row_subgroups(const kernel_impl_params& params, size_t tokens) {
+    const auto desc = params.typed_desc<paged_attention>();
+    const size_t kv_group_size = desc->heads_num / desc->kv_heads_num;
+    const size_t head_splits = kv_group_size > gqa_multi_tokens_rows_per_sg ? kv_group_size / gqa_multi_tokens_rows_per_sg : 1;
+    return ceil_div(tokens, get_gqa_multi_tokens_per_sg(params)) * head_splits;
 }
 
 inline size_t get_max_subsequence_len(const kernel_impl_params& params) {
@@ -249,7 +258,7 @@ inline bool supports_gqa_multi_tokens_dpas_kernel(const kernel_impl_params& para
 
     const auto desc = params.typed_desc<paged_attention>();
     const size_t kv_group_size = desc->heads_num / desc->kv_heads_num;
-    if (kv_group_size > gqa_multi_tokens_rows_per_sg) {
+    if (kv_group_size > gqa_multi_tokens_rows_per_sg && kv_group_size % gqa_multi_tokens_rows_per_sg != 0) {
         return false;
     }
 
@@ -309,7 +318,7 @@ inline bool masked_rows_prefers_small_q(const kernel_impl_params& params, size_t
     const size_t subsequences = params.memory_deps.at(PagedAttentionInputIdx::SUBSEQUENCE_BEGINS)->count() - 1;
     const size_t context_len = desc->sliding_window > 0 ? std::min(max_context_len, desc->sliding_window + max_tokens) : max_context_len;
     const size_t subgroups =
-        subsequences * desc->kv_heads_num * ceil_div(context_len, seq_len_partition_size) * ceil_div(max_tokens, get_gqa_multi_tokens_per_sg(params));
+        subsequences * desc->kv_heads_num * ceil_div(context_len, seq_len_partition_size) * get_gqa_multi_tokens_row_subgroups(params, max_tokens);
     const double per_eu = get_kv_compressed(params) ? masked_rows_small_q_subgroups_per_eu_compressed : masked_rows_small_q_subgroups_per_eu_f16;
     return static_cast<double>(subgroups) >= per_eu * params.get_device_info().execution_units_count;
 }
@@ -345,7 +354,11 @@ inline GQAMultiTokensKernel select_gqa_multi_tokens_kernel(const kernel_impl_par
     if (forced != GQAMultiTokensKernel::SMALL_Q) {
         const size_t max_context_len = get_max_context_len(params);
         const auto desc = params.typed_desc<paged_attention>();
-        if (gqa_multi_tokens_rows_per_sg % (desc->heads_num / desc->kv_heads_num) != 0) {
+        const size_t group_size = desc->heads_num / desc->kv_heads_num;
+        // POC: a group above 8 (split over subgroups) always reads the KV once, measured faster than the fallback
+        if (group_size > gqa_multi_tokens_rows_per_sg) {
+            // always small_q
+        } else if (gqa_multi_tokens_rows_per_sg % group_size != 0) {
             if (!masked_rows_prefers_small_q(params, max_subsequence_len, max_context_len)) {
                 return without_small_q;
             }
@@ -361,7 +374,7 @@ inline GQAMultiTokensKernel select_gqa_multi_tokens_kernel(const kernel_impl_par
         }
     }
 
-    const auto subgroups_num = ceil_div(max_subsequence_len, get_gqa_multi_tokens_per_sg(params));
+    const auto subgroups_num = get_gqa_multi_tokens_row_subgroups(params, max_subsequence_len);
     if (subgroups_num * subgroup_size > params.get_device_info().max_work_group_size) {
         return GQAMultiTokensKernel::NONE;
     }
@@ -1003,7 +1016,7 @@ public:
             const auto desc = params.typed_desc<paged_attention>();
             auto* rtp = static_cast<PagedAttentionRuntimeParams*>(rt_params);
             const size_t subsequences_num = params.input_layouts[PagedAttentionInputIdx::PAST_LENS].get_partial_shape()[0].get_length();
-            const size_t row_subgroups = ceil_div(get_max_subsequence_len(params), get_gqa_multi_tokens_per_sg(params));
+            const size_t row_subgroups = get_gqa_multi_tokens_row_subgroups(params, get_max_subsequence_len(params));
             const size_t work_groups = subsequences_num * desc->kv_heads_num * rtp->num_of_partitions;
             const size_t local_size = get_small_q_subgroups(params, row_subgroups, work_groups) * subgroup_size;
 

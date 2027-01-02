@@ -6,6 +6,8 @@
 // A work-group processes one subsequence x one KV head x one partition. Each subgroup owns
 // TOKENS_PER_SG query tokens x KV_HEADS_GROUP_SIZE heads of the 8 rows of the DPAS M tile (all 8 when the group size
 // divides 8, the rest are masked), so QK^T and P@V both run on DPAS with online softmax in registers.
+// A group size above 8 (a multiple of 8) is split instead: a subgroup owns 8 heads of one query token, and the
+// KV_HEADS_GROUP_SIZE / 8 subgroups of a token share the K/V tile, so the KV cache is still read once per partition.
 // The dequantized K/V tile is shared through SLM.
 // Partial results per partition are merged by paged_attention_opt.cl (SDPA_STAGE_1, MULTI_TOKENS_PROCESSING).
 
@@ -23,7 +25,11 @@
     #error "pa_small_q_opt.cl: SUBGROUP_SIZE and PAGED_ATTENTION_BLOCK_SIZE must be 16"
 #endif
 
-#if TOKENS_PER_SG < 1 || TOKENS_PER_SG * KV_HEADS_GROUP_SIZE > 8
+#if KV_HEADS_GROUP_SIZE > 8
+    #if KV_HEADS_GROUP_SIZE % 8 != 0 || TOKENS_PER_SG != 1
+        #error "pa_small_q_opt.cl: a KV group size above 8 must be a multiple of 8 and a subgroup owns 8 heads of one token"
+    #endif
+#elif TOKENS_PER_SG < 1 || TOKENS_PER_SG * KV_HEADS_GROUP_SIZE > 8
     #error "pa_small_q_opt.cl: each subgroup must own the rows of 1 to 8 / KV_HEADS_GROUP_SIZE whole query tokens"
 #endif
 
@@ -45,7 +51,17 @@
 #define CHUNKS (HEAD_SIZE / SUBGROUP_SIZE)
 #define ROWS 8
 // Rows from USED_ROWS on hold no query and are masked; the masking only compiles in when the group size does not divide 8
-#define USED_ROWS (TOKENS_PER_SG * KV_HEADS_GROUP_SIZE)
+#if KV_HEADS_GROUP_SIZE > 8
+    #define HEAD_SPLITS (KV_HEADS_GROUP_SIZE / 8)
+    #define USED_ROWS 8
+    // Query token (offset in the subsequence) and head (within the KV group) of row m of subgroup sgid
+    #define ROW_TOKEN_OFF(sgid, m) ((sgid) / HEAD_SPLITS)
+    #define ROW_HEAD(sgid, m) (((sgid) % HEAD_SPLITS) * 8 + (m))
+#else
+    #define USED_ROWS (TOKENS_PER_SG * KV_HEADS_GROUP_SIZE)
+    #define ROW_TOKEN_OFF(sgid, m) ((sgid) * TOKENS_PER_SG + (m) / KV_HEADS_GROUP_SIZE)
+    #define ROW_HEAD(sgid, m) ((m) % KV_HEADS_GROUP_SIZE)
+#endif
 #define QUERY_ROW_STRIDE (K_HEAD_SIZE * HEADS_NUM + INPUT0_PAD_BEFORE_FEATURE_NUM + INPUT0_PAD_AFTER_FEATURE_NUM)
 
 #if HAS_TOKEN_TYPE_IDS
@@ -319,9 +335,9 @@ KERNEL(pa_small_q_opt)(
     unroll_for (uint c = 0; c < CHUNKS; c++) {
         half8 q;
         unroll_for (uint m = 0; m < ROWS; m++) {
-            const uint token_off = sgid * TOKENS_PER_SG + m / KV_HEADS_GROUP_SIZE;
+            const uint token_off = ROW_TOKEN_OFF(sgid, m);
             const uint token = query_begin + (token_off < query_count ? token_off : 0);
-            const uint head = head_begin + m % KV_HEADS_GROUP_SIZE;
+            const uint head = head_begin + ROW_HEAD(sgid, m);
             q[m] = query[INPUT0_OFFSET + token * QUERY_ROW_STRIDE + head * HEAD_SIZE + c * SUBGROUP_SIZE + sglid];
         }
         q_cache[c] = as_short8(q);
@@ -342,7 +358,7 @@ KERNEL(pa_small_q_opt)(
     uint key_begin[ROWS];
 #endif
     unroll_for (uint m = 0; m < ROWS; m++) {
-        const uint token_off = sgid * TOKENS_PER_SG + m / KV_HEADS_GROUP_SIZE;
+        const uint token_off = ROW_TOKEN_OFF(sgid, m);
         const uint causal_len = past_len + token_off + 1;
         key_end[m] = causal_len;
 #if SLIDING_WINDOW_SIZE != 0
@@ -371,7 +387,7 @@ KERNEL(pa_small_q_opt)(
     uint physical_block = tile_count ? (uint)block_indices[block_table_begin + tile_start / BLOCK] : 0;
 
     // A subgroup without query rows (padded work-group, or a shorter subsequence) only helps dequantize
-    const bool sg_has_rows = sgid * TOKENS_PER_SG < query_count;
+    const bool sg_has_rows = ROW_TOKEN_OFF(sgid, 0) < query_count;
 
     for (uint tile = 0; tile < tile_count; tile++) {
         const uint key_start = tile_start + tile * BLOCK;
@@ -412,7 +428,7 @@ KERNEL(pa_small_q_opt)(
             float scores[ROWS];
             vstore8(s, 0, scores);
             unroll_for (uint m = 0; m < ROWS; m++) {
-                const uint token_off = sgid * TOKENS_PER_SG + m / KV_HEADS_GROUP_SIZE;
+                const uint token_off = ROW_TOKEN_OFF(sgid, m);
 #if USED_ROWS < ROWS
                 bool valid = m < USED_ROWS && token_off < query_count && key_pos < key_end[m];
 #else
@@ -431,7 +447,7 @@ KERNEL(pa_small_q_opt)(
 #endif
 #if HAS_ALIBI
                 // ALiBi uses the causal distance, also for type-1 tokens
-                scores[m] += convert_float(alibi_slopes[head_begin + m % KV_HEADS_GROUP_SIZE]) * ((int)key_pos - (int)(past_len + token_off));
+                scores[m] += convert_float(alibi_slopes[head_begin + ROW_HEAD(sgid, m)]) * ((int)key_pos - (int)(past_len + token_off));
 #endif
                 if (!valid)
                     scores[m] = -INFINITY;
@@ -489,7 +505,7 @@ KERNEL(pa_small_q_opt)(
     vstore8(row_sum, 0, sum_arr);
 
     unroll_for (uint m = 0; m < ROWS; m++) {
-        const uint token_off = sgid * TOKENS_PER_SG + m / KV_HEADS_GROUP_SIZE;
+        const uint token_off = ROW_TOKEN_OFF(sgid, m);
 #if USED_ROWS < ROWS
         if (m >= USED_ROWS || token_off >= query_count)
 #else
@@ -498,7 +514,7 @@ KERNEL(pa_small_q_opt)(
             continue;
 
         const uint token = query_begin + token_off;
-        const uint head = head_begin + m % KV_HEADS_GROUP_SIZE;
+        const uint head = head_begin + ROW_HEAD(sgid, m);
         const float denom = sum_arr[m];
         const float inv_denom = denom > 0.0f ? 1.0f / denom : 0.0f;
 
@@ -530,6 +546,11 @@ KERNEL(pa_small_q_opt)(
 #undef CHUNKS
 #undef ROWS
 #undef USED_ROWS
+#undef ROW_TOKEN_OFF
+#undef ROW_HEAD
+#ifdef HEAD_SPLITS
+#undef HEAD_SPLITS
+#endif
 #undef QUERY_ROW_STRIDE
 #undef K_BLOCK_ELEMS
 #undef V_BLOCK_ELEMS
